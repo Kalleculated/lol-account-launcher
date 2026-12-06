@@ -1480,13 +1480,27 @@ fn mmr_title(m: &vault::MmrEstimate) -> String {
     if r.division.is_empty() { format!("MMR ≈ {t}") } else { format!("MMR ≈ {t} {}", r.division) }
 }
 
-/// Green when the lobby was clearly above the account's rank, red when below.
-fn mmr_color(s: &RankStats, m: &vault::MmrEstimate) -> Color32 {
+/// Some(true) when the lobby was clearly above the account's rank, Some(false) when below.
+fn mmr_trend(s: &RankStats, m: &vault::MmrEstimate) -> Option<bool> {
     match own_rank(s, m).map(|r| m.score - rank::score(r)) {
-        Some(d) if d >= 50 => Color32::from_rgb(110, 200, 130),
-        Some(d) if d <= -50 => Color32::from_rgb(230, 110, 110),
-        _ => MUTED,
+        Some(d) if d >= 50 => Some(true),
+        Some(d) if d <= -50 => Some(false),
+        _ => None,
     }
+}
+
+/// Small filled triangle: green pointing up, or red pointing down.
+fn trend_arrow(ui: &mut egui::Ui, up: bool) -> egui::Response {
+    use egui::{Shape, pos2};
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(9.0, 12.0), egui::Sense::hover());
+    let (c, w, h) = (rect.center(), 4.0, 3.5);
+    let (pts, col) = if up {
+        (vec![pos2(c.x, c.y - h), pos2(c.x + w, c.y + h), pos2(c.x - w, c.y + h)], Color32::from_rgb(110, 200, 130))
+    } else {
+        (vec![pos2(c.x - w, c.y - h), pos2(c.x + w, c.y - h), pos2(c.x, c.y + h)], Color32::from_rgb(230, 110, 110))
+    };
+    ui.painter().add(Shape::convex_polygon(pts, col, Stroke::NONE));
+    resp
 }
 
 fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
@@ -1639,7 +1653,10 @@ fn account_card(
                             }
                             if let Some(m) = mmr {
                                 ui.label(RichText::new("·").color(MUTED).size(12.0));
-                                ui.add(egui::Label::new(RichText::new(mmr_title(m)).color(mmr_color(s, m)).size(12.0)).truncate())
+                                if let Some(up) = mmr_trend(s, m) {
+                                    trend_arrow(ui, up).on_hover_text(mmr_tooltip(s, m));
+                                }
+                                ui.add(egui::Label::new(RichText::new(mmr_title(m)).color(MUTED).size(12.0)).truncate())
                                     .on_hover_text(mmr_tooltip(s, m));
                             }
                         }
