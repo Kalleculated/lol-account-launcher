@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod rank;
 mod riot;
 mod store;
 mod sync;
@@ -8,12 +9,15 @@ mod vault;
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 use store::Settings;
 use sync::{GitHubRemote, Remote, SyncError, SyncOutcome};
-use vault::{VaultAccount, VaultContents, VaultKey};
+use vault::{RankStats, VaultAccount, VaultContents, VaultKey};
 
 // Palette
 const BG: Color32 = Color32::from_rgb(9, 14, 24);
@@ -72,6 +76,7 @@ struct Form {
     password: String,
     show_password: bool,
     region: String,
+    riot_id: String,
     note: String,
     error: String,
 }
@@ -84,8 +89,27 @@ struct SettingsUi {
     old_pw: String,
     new_pw: String,
     new_pw2: String,
+    riot_key: String,
+    /// A backup that uses another master password, waiting for it.
+    import_bytes: Option<Vec<u8>>,
+    import_pw: String,
     msg: String,
     msg_ok: bool,
+}
+
+/// A rank lookup finished (from the client after a login, or from the API).
+struct RankResult {
+    id: String,
+    /// Riot ID the client reported (client lookups only).
+    riot_id: Option<String>,
+    stats: Result<RankStats, String>,
+}
+
+#[derive(Default)]
+struct RankShared {
+    /// An API refresh is running.
+    refreshing: bool,
+    results: Vec<RankResult>,
 }
 
 /// The remote vault uses a different master password.
@@ -120,7 +144,16 @@ struct App {
     show_settings: bool,
     settings_ui: SettingsUi,
     confirm_delete: Option<String>,
+    /// A game is running: ask before closing it to switch to this account.
+    confirm_switch: Option<String>,
     reunlock: Option<Reunlock>,
+    ranks: Arc<Mutex<RankShared>>,
+    /// Ranks were refreshed from the API once after unlocking.
+    auto_refreshed: bool,
+    /// Cached so the keyring is not read every frame.
+    has_riot_key: bool,
+    /// Bumped per login, so an older login's rank lookup knows it is stale.
+    login_gen: Arc<AtomicU64>,
     status: Arc<Mutex<Status>>,
     sync: Arc<Mutex<SyncShared>>,
     sync_view: SyncView,
@@ -146,7 +179,12 @@ impl App {
             show_settings: false,
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
+            confirm_switch: None,
             reunlock: None,
+            ranks: Arc::new(Mutex::new(RankShared::default())),
+            auto_refreshed: false,
+            has_riot_key: store::riot_api_key().is_some(),
+            login_gen: Arc::new(AtomicU64::new(0)),
             status: Arc::new(Mutex::new(Status::Idle)),
             sync: Arc::new(Mutex::new(SyncShared::default())),
             sync_view: SyncView::Idle,
@@ -300,24 +338,35 @@ impl App {
 
     // ---------- accounts ----------
 
-    fn start_login(&mut self, ctx: &egui::Context, id: &str) {
+    /// `close_game`: the user agreed to close a running game.
+    fn start_login(&mut self, ctx: &egui::Context, id: &str, close_game: bool) {
+        if !close_game && riot::game_running() {
+            self.confirm_switch = Some(id.to_string());
+            return;
+        }
         let Some(acc) = self.vault.get_mut(id) else { return };
         if acc.password.is_empty() {
             return self.set_status(Status::Err("No password saved for this account — edit it first".into()));
         }
         acc.last_used = Some(store::now());
         let name = acc.label.clone();
+        let account_id = acc.id.clone();
+        let launch_league = self.settings.launch_league;
         let req = riot::LoginRequest {
             username: acc.username.clone(),
             password: acc.password.clone(),
             client_path: self.settings.riot_client_path.clone(),
             delay: Duration::from_secs_f32(self.settings.login_delay_secs),
-            launch_league: self.settings.launch_league,
+            launch_league,
+            close_game,
         };
         let close_after = self.settings.close_after_login;
         self.persist();
 
         let status = self.status.clone();
+        let ranks = self.ranks.clone();
+        let login_gen = self.login_gen.clone();
+        let my_gen = login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let set = |s: Status| {
@@ -338,7 +387,22 @@ impl App {
             match result {
                 Ok(()) => {
                     set(Status::Ok(format!("Logged in as {name}")));
+                    if launch_league {
+                        // Read rank and Riot ID from the League client once it is up.
+                        let current = || login_gen.load(Ordering::SeqCst) == my_gen;
+                        let res = rank::from_client(Duration::from_secs(180), store::now(), current);
+                        // A newer login owns the client now; this result may be for it.
+                        if current() {
+                            let (riot_id, stats) = match res {
+                                Ok(info) => (Some(info.riot_id), Ok(info.stats)),
+                                Err(e) => (None, Err(format!("{e:#}"))),
+                            };
+                            ranks.lock().unwrap().results.push(RankResult { id: account_id, riot_id, stats });
+                            ctx.request_repaint();
+                        }
+                    }
                     if close_after {
+                        // Give the UI a moment to save the rank first.
                         std::thread::sleep(Duration::from_secs(2));
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
@@ -346,6 +410,116 @@ impl App {
                 Err(e) => set(Status::Err(format!("{e:#}"))),
             }
         });
+    }
+
+    /// Refresh every account with a Riot ID from Riot's API (needs a key).
+    fn refresh_ranks(&mut self, ctx: &egui::Context) {
+        let Some(key) = store::riot_api_key() else {
+            return self.set_status(Status::Err("Add a Riot API key in Settings to refresh ranks".into()));
+        };
+        let jobs: Vec<(String, String, String, String)> = self
+            .vault
+            .live()
+            .filter(|a| !a.riot_id.trim().is_empty())
+            .map(|a| {
+                let puuid = a.stats.as_ref().map(|s| s.puuid.clone()).unwrap_or_default();
+                (a.id.clone(), a.region.clone(), a.riot_id.clone(), puuid)
+            })
+            .collect();
+        if jobs.is_empty() {
+            return self.set_status(Status::Err(
+                "No account has a Riot ID yet — log in once, or add it with ✏".into(),
+            ));
+        }
+        {
+            let mut r = self.ranks.lock().unwrap();
+            if r.refreshing {
+                return;
+            }
+            r.refreshing = true;
+        }
+        let ranks = self.ranks.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let api = rank::Api::new(&key);
+            for (id, region, riot_id, puuid) in jobs {
+                let mut res = api.stats(&region, &riot_id, &puuid, store::now());
+                if res.is_err() && !puuid.is_empty() {
+                    // Cached id may be stale (region changed): look it up again.
+                    res = api.stats(&region, &riot_id, "", store::now());
+                }
+                let stats = res.map_err(|e| format!("{riot_id}: {e:#}"));
+                let fatal = matches!(&stats, Err(e) if e.contains("API key") || e.contains("rate limit"));
+                ranks.lock().unwrap().results.push(RankResult { id, riot_id: None, stats });
+                ctx.request_repaint();
+                if fatal {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            ranks.lock().unwrap().refreshing = false;
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_ranks(&mut self) {
+        let results = std::mem::take(&mut self.ranks.lock().unwrap().results);
+        if results.is_empty() {
+            return;
+        }
+        let now = store::now();
+        let mut changed = false;
+        let mut errors = Vec::new();
+        let mut updated = 0;
+        for r in results {
+            let Some(acc) = self.vault.get_mut(&r.id) else { continue };
+            match r.stats {
+                Ok(stats) => {
+                    if let Some(rid) = r.riot_id.filter(|rid| *rid != acc.riot_id) {
+                        acc.riot_id = rid;
+                        acc.updated_at = now;
+                    }
+                    acc.stats = Some(stats);
+                    changed = true;
+                    updated += 1;
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+        if changed {
+            self.persist();
+        }
+        if !errors.is_empty() {
+            errors.dedup();
+            self.set_status(Status::Err(format!("Rank not updated — {}", errors.join("; "))));
+        } else if updated > 1 {
+            self.set_status(Status::Ok(format!("Ranks updated for {updated} accounts")));
+        }
+    }
+
+    fn toggle_pin(&mut self, id: &str) {
+        if let Some(a) = self.vault.get_mut(id) {
+            a.pinned = !a.pinned;
+            a.updated_at = store::now();
+            self.persist();
+        }
+    }
+
+    fn copy(&mut self, id: &str, what: CopyWhat) {
+        let Some(a) = self.vault.get(id) else { return };
+        let (text, label, secret) = match what {
+            CopyWhat::Username => (a.username.clone(), "Username", false),
+            CopyWhat::Password => (a.password.clone(), "Password", true),
+            CopyWhat::RiotId => (a.riot_id.clone(), "Riot ID", false),
+        };
+        if text.is_empty() {
+            return self.set_status(Status::Err(format!("{label} is empty")));
+        }
+        match copy_to_clipboard(text, secret) {
+            Ok(()) if secret => self.set_status(Status::Ok(format!("{label} copied — clipboard clears in 30 s"))),
+            Ok(()) => self.set_status(Status::Ok(format!("{label} copied"))),
+            Err(e) => self.set_status(Status::Err(format!("Copy failed: {e}"))),
+        }
     }
 
     fn save_form(&mut self) {
@@ -366,16 +540,33 @@ impl App {
         } else {
             std::mem::take(&mut f.password)
         };
+        let riot_id = f.riot_id.trim().to_string();
+        if !riot_id.is_empty() && rank::split_riot_id(&riot_id).is_none() {
+            f.error = "Riot ID must look like Name#TAG".into();
+            return;
+        }
+        let region = f.region.clone();
+        // Keep the cached account id only while Riot ID and region are unchanged.
+        let stats = existing.as_ref().and_then(|a| a.stats.clone()).map(|mut s| {
+            let same = existing.as_ref().is_some_and(|a| a.riot_id == riot_id && a.region == region);
+            if !same {
+                s.puuid.clear();
+            }
+            s
+        });
         self.vault.upsert(VaultAccount {
             id,
             label,
             username: f.username.trim().to_string(),
             password,
-            region: f.region.clone(),
+            region,
             note: f.note.trim().to_string(),
-            last_used: existing.and_then(|a| a.last_used),
+            last_used: existing.as_ref().and_then(|a| a.last_used),
             updated_at: store::now(),
             deleted: false,
+            pinned: existing.as_ref().is_some_and(|a| a.pinned),
+            riot_id,
+            stats,
         });
         self.form = None;
         self.persist();
@@ -612,9 +803,24 @@ impl eframe::App for App {
             }
         }
 
+        let unlocked = self.screen.is_none();
+        if unlocked {
+            self.poll_ranks();
+            if !self.auto_refreshed {
+                self.auto_refreshed = true;
+                // Refresh on start when a key is set and some rank is older than 30 min.
+                let stale = self.vault.live().any(|a| {
+                    !a.riot_id.is_empty() && a.stats.as_ref().is_none_or(|s| store::now().saturating_sub(s.checked_at) > 1800)
+                });
+                if stale && self.has_riot_key {
+                    self.refresh_ranks(&ctx);
+                }
+            }
+        }
+        let refreshing = self.ranks.lock().unwrap().refreshing;
+
         let status = self.status();
         let busy = matches!(status, Status::Busy(_));
-        let unlocked = self.screen.is_none();
 
         // Header
         egui::Panel::top("header")
@@ -629,6 +835,13 @@ impl eframe::App for App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if ui.add(icon_button("⚙")).on_hover_text("Settings").clicked() {
                                 self.show_settings = !self.show_settings;
+                            }
+                            if self.has_riot_key {
+                                if refreshing {
+                                    ui.add_sized([32.0, 32.0], egui::Spinner::new().size(16.0).color(GOLD));
+                                } else if ui.add(icon_button("🔄")).on_hover_text("Refresh ranks").clicked() {
+                                    self.refresh_ranks(&ctx);
+                                }
                             }
                             if ui.add(primary_button("+  Add account")).clicked() {
                                 self.form = Some(Form { region: "EUW".into(), ..Default::default() });
@@ -688,17 +901,22 @@ impl eframe::App for App {
         }
 
         // Account list
-        let mut login_id = None;
-        let mut edit_id = None;
+        let mut card_action = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
-                ui.add(
+                let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("🔍  Search accounts…")
+                        .hint_text("🔍  Search name, user, Riot ID, region, rank…   (Ctrl+F)")
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8)),
                 );
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+                    search.request_focus();
+                }
+                if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.search.clear();
+                }
                 ui.add_space(14.0);
 
                 if self.vault.live_count() == 0 {
@@ -711,52 +929,52 @@ impl eframe::App for App {
                     return;
                 }
 
-                let q = self.search.to_lowercase();
-                let mut accounts: Vec<&VaultAccount> = self
-                    .vault
-                    .live()
-                    .filter(|a| {
-                        q.is_empty()
-                            || a.label.to_lowercase().contains(&q)
-                            || a.username.to_lowercase().contains(&q)
-                            || a.region.to_lowercase().contains(&q)
-                            || a.note.to_lowercase().contains(&q)
-                    })
-                    .collect();
-                accounts.sort_by_key(|a| std::cmp::Reverse(a.last_used.unwrap_or(0)));
+                let q = self.search.trim().to_lowercase();
+                let mut accounts: Vec<&VaultAccount> = self.vault.live().filter(|a| matches_search(a, &q)).collect();
+                // Pinned first, then most recently used.
+                accounts.sort_by_key(|a| (std::cmp::Reverse(a.pinned), std::cmp::Reverse(a.last_used.unwrap_or(0))));
 
+                if accounts.is_empty() {
+                    ui.add_space(40.0);
+                    ui.vertical_centered(|ui| ui.label(RichText::new("No matching accounts").color(MUTED)));
+                    return;
+                }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for acc in accounts {
-                        match account_card(ui, acc, busy) {
-                            CardAction::Login => login_id = Some(acc.id.clone()),
-                            CardAction::Edit => edit_id = Some(acc.id.clone()),
-                            CardAction::Delete => self.confirm_delete = Some(acc.id.clone()),
-                            CardAction::None => {}
+                        let a = account_card(ui, acc, busy);
+                        if !matches!(a, CardAction::None) {
+                            card_action = Some((acc.id.clone(), a));
                         }
                         ui.add_space(10.0);
                     }
                 });
             });
 
-        if let Some(id) = login_id {
-            self.start_login(&ctx, &id);
-        }
-        if let Some(id) = edit_id {
-            if let Some(a) = self.vault.get(&id) {
-                self.form = Some(Form {
-                    id: Some(a.id.clone()),
-                    label: a.label.clone(),
-                    username: a.username.clone(),
-                    region: a.region.clone(),
-                    note: a.note.clone(),
-                    ..Default::default()
-                });
+        match card_action {
+            Some((id, CardAction::Login)) => self.start_login(&ctx, &id, false),
+            Some((id, CardAction::Edit)) => {
+                if let Some(a) = self.vault.get(&id) {
+                    self.form = Some(Form {
+                        id: Some(a.id.clone()),
+                        label: a.label.clone(),
+                        username: a.username.clone(),
+                        region: a.region.clone(),
+                        riot_id: a.riot_id.clone(),
+                        note: a.note.clone(),
+                        ..Default::default()
+                    });
+                }
             }
+            Some((id, CardAction::Delete)) => self.confirm_delete = Some(id),
+            Some((id, CardAction::Pin)) => self.toggle_pin(&id),
+            Some((id, CardAction::Copy(what))) => self.copy(&id, what),
+            Some((_, CardAction::None)) | None => {}
         }
 
         self.form_window(&ctx);
         self.settings_window(&ctx);
         self.delete_window(&ctx);
+        self.switch_window(&ctx);
         self.reunlock_window(&ctx);
     }
 }
@@ -766,6 +984,62 @@ enum CardAction {
     Login,
     Edit,
     Delete,
+    Pin,
+    Copy(CopyWhat),
+}
+
+#[derive(Clone, Copy)]
+enum CopyWhat {
+    Username,
+    Password,
+    RiotId,
+}
+
+fn matches_search(a: &VaultAccount, q: &str) -> bool {
+    if q.is_empty() {
+        return true;
+    }
+    let rank = a.stats.as_ref().map(|s| rank_line(s)).unwrap_or_default();
+    [&a.label, &a.username, &a.region, &a.note, &a.riot_id, &rank].iter().any(|f| f.to_lowercase().contains(q))
+}
+
+/// "Gold II · 54 LP · Lv 312" (solo queue, else flex).
+fn rank_line(s: &RankStats) -> String {
+    let rank = match (&s.solo, &s.flex) {
+        (Some(r), _) => rank::describe(r),
+        (None, Some(r)) => format!("{} (Flex)", rank::describe(r)),
+        (None, None) => "Unranked".into(),
+    };
+    if s.level > 0 { format!("{rank} · Lv {}", s.level) } else { rank }
+}
+
+fn rank_tooltip(s: &RankStats) -> String {
+    let queue = |name: &str, r: &Option<vault::Rank>| match r {
+        Some(r) => {
+            let games = r.wins + r.losses;
+            let wr = if games > 0 { r.wins * 100 / games } else { 0 };
+            format!("{name}: {} — {}W {}L ({wr}%)", rank::describe(r), r.wins, r.losses)
+        }
+        None => format!("{name}: unranked"),
+    };
+    format!("{}\n{}\nUpdated {}", queue("Solo/Duo", &s.solo), queue("Flex", &s.flex), ago(s.checked_at))
+}
+
+fn tier_color(s: &RankStats) -> Color32 {
+    let tier = s.solo.as_ref().or(s.flex.as_ref()).map(|r| r.tier.as_str()).unwrap_or("");
+    match tier {
+        "IRON" => Color32::from_rgb(150, 140, 135),
+        "BRONZE" => Color32::from_rgb(190, 130, 90),
+        "SILVER" => Color32::from_rgb(180, 195, 210),
+        "GOLD" => GOLD,
+        "PLATINUM" => Color32::from_rgb(80, 200, 190),
+        "EMERALD" => Color32::from_rgb(70, 200, 120),
+        "DIAMOND" => Color32::from_rgb(120, 150, 245),
+        "MASTER" => Color32::from_rgb(190, 110, 230),
+        "GRANDMASTER" => Color32::from_rgb(230, 90, 90),
+        "CHALLENGER" => Color32::from_rgb(240, 210, 120),
+        _ => MUTED,
+    }
 }
 
 fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction {
@@ -795,6 +1069,15 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction
                         if !acc.region.is_empty() {
                             badge(ui, &acc.region);
                         }
+                        // Pin: always visible when pinned, otherwise on hover.
+                        if acc.pinned || hovered {
+                            let (icon, color, tip) =
+                                if acc.pinned { ("★", GOLD, "Unpin") } else { ("☆", MUTED, "Pin to top") };
+                            let star = egui::Button::new(RichText::new(icon).size(15.0).color(color)).frame(false);
+                            if ui.add(star).on_hover_text(tip).clicked() {
+                                action = CardAction::Pin;
+                            }
+                        }
                     });
                     let mut sub = acc.username.clone();
                     if !acc.note.is_empty() {
@@ -802,15 +1085,32 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction
                         sub.push_str(&acc.note);
                     }
                     ui.label(RichText::new(sub).color(MUTED).size(12.5));
+                    if let Some(s) = &acc.stats {
+                        ui.label(RichText::new(rank_line(s)).color(tier_color(s)).size(12.0).strong())
+                            .on_hover_text(rank_tooltip(s));
+                    }
                     if let Some(t) = acc.last_used {
                         ui.label(RichText::new(format!("Last used {}", ago(t))).color(MUTED.gamma_multiply(0.8)).size(11.0));
                     }
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(icon_button("🗑")).on_hover_text("Delete").clicked() {
-                        action = CardAction::Delete;
-                    }
+                    egui::containers::menu::MenuButton::from_button(icon_button("⋯")).ui(ui, |ui| {
+                        ui.set_min_width(160.0);
+                        if ui.button("Copy username").clicked() {
+                            action = CardAction::Copy(CopyWhat::Username);
+                        }
+                        if ui.button("Copy password").on_hover_text("Cleared from the clipboard after 30 s").clicked() {
+                            action = CardAction::Copy(CopyWhat::Password);
+                        }
+                        if !acc.riot_id.is_empty() && ui.button("Copy Riot ID").clicked() {
+                            action = CardAction::Copy(CopyWhat::RiotId);
+                        }
+                        ui.separator();
+                        if ui.button(RichText::new("Delete…").color(DANGER)).clicked() {
+                            action = CardAction::Delete;
+                        }
+                    });
                     if ui.add(icon_button("✏")).on_hover_text("Edit").clicked() {
                         action = CardAction::Edit;
                     }
@@ -867,6 +1167,8 @@ impl App {
                             ui.selectable_value(&mut form.region, r.to_string(), *r);
                         }
                     });
+                field_label(ui, "Riot ID (for ranks — filled in after the first login)");
+                ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
                 field_label(ui, "Note");
                 ui.add(text_input(&mut form.note).hint_text("optional"));
 
@@ -907,6 +1209,7 @@ impl App {
         let last_sync = self.settings.sync.last_sync;
         let remembered = store::remembered_key().is_some();
         let dir = self.dir.clone();
+        let has_riot_key = self.has_riot_key;
         let s = &mut self.settings;
         let su = &mut self.settings_ui;
         // Fill most of the app window instead of a small fixed box.
@@ -986,6 +1289,65 @@ impl App {
                         }
                     });
 
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("Riot API key (rank refresh)").color(GOLD).strong());
+                    ui.label(
+                        RichText::new(
+                            "Optional. Without a key, rank and level update whenever you log in with \
+                             \"Start League after login\" on. With a key from developer.riotgames.com \
+                             all accounts with a Riot ID refresh at once. Personal dev keys expire after 24 h. \
+                             The key stays in Windows Credential Manager and is never synced.",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - if has_riot_key { 200.0 } else { 100.0 };
+                        ui.add_sized(
+                            [w, 30.0],
+                            text_input(&mut su.riot_key)
+                                .password(true)
+                                .hint_text(if has_riot_key { "Key saved — paste a new one to replace" } else { "RGAPI-…" }),
+                        );
+                        if ui.add(secondary_button("Save")).clicked() {
+                            action = Some(SettingsAction::SaveRiotKey);
+                        }
+                        if has_riot_key && ui.add(secondary_button("Remove")).clicked() {
+                            action = Some(SettingsAction::RemoveRiotKey);
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("Backup").color(GOLD).strong());
+                    ui.label(
+                        RichText::new(
+                            "Export writes an encrypted copy of the vault (same master password). \
+                             Import merges a backup into your accounts — nothing is overwritten by older data.",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.add(secondary_button("Export backup…")).clicked() {
+                            action = Some(SettingsAction::ExportBackup);
+                        }
+                        if ui.add(secondary_button("Import backup…")).clicked() {
+                            action = Some(SettingsAction::ImportBackup);
+                        }
+                    });
+                    if su.import_bytes.is_some() {
+                        field_label(ui, "This backup uses another master password — enter it");
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width() - 100.0;
+                            ui.add_sized([w, 30.0], text_input(&mut su.import_pw).password(true));
+                            if ui.add(secondary_button("Import")).clicked() {
+                                action = Some(SettingsAction::ImportWithPassword);
+                            }
+                        });
+                    }
+
                     if !su.msg.is_empty() {
                         ui.add_space(4.0);
                         ui.label(RichText::new(&su.msg).color(if su.msg_ok { TEAL } else { DANGER }));
@@ -1054,6 +1416,37 @@ impl App {
                 store::forget_key();
                 result = Ok("This PC will ask for the master password next time".into());
             }
+            SettingsAction::SaveRiotKey => {
+                let key = su.riot_key.trim().to_string();
+                if key.is_empty() {
+                    result = Err("Paste a key first".into());
+                } else if let Err(e) = store::set_riot_api_key(&key) {
+                    result = Err(format!("{e:#}"));
+                } else {
+                    su.riot_key.clear();
+                    self.has_riot_key = true;
+                    self.refresh_ranks(ctx);
+                    result = Ok("Riot API key saved — refreshing ranks…".into());
+                }
+            }
+            SettingsAction::RemoveRiotKey => {
+                store::delete_riot_api_key();
+                self.has_riot_key = false;
+                result = Ok("Riot API key removed".into());
+            }
+            SettingsAction::ExportBackup => result = self.export_backup(),
+            SettingsAction::ImportBackup => result = self.import_backup(),
+            SettingsAction::ImportWithPassword => {
+                let bytes = su.import_bytes.clone().unwrap_or_default();
+                result = match vault::open_with_password(&bytes, &su.import_pw) {
+                    Ok((_, theirs)) => {
+                        su.import_bytes = None;
+                        su.import_pw.clear();
+                        Ok(self.merge_backup(&theirs))
+                    }
+                    Err(e) => Err(e.to_string()),
+                };
+            }
         }
         let su = &mut self.settings_ui;
         match result {
@@ -1096,6 +1489,96 @@ impl App {
         } else {
             "Master password changed".into()
         })
+    }
+
+    fn export_backup(&mut self) -> Result<String, String> {
+        let Some(key) = &self.key else { return Err("Vault is locked".into()) };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Export encrypted backup")
+            .set_file_name(format!("lol-vault-backup-{}.lolvault", date_string(store::now())))
+            .add_filter("Vault backup", &["lolvault"])
+            .save_file()
+        else {
+            return Err("Export cancelled".into());
+        };
+        let bytes = vault::encrypt(&self.vault, key).map_err(|e| format!("{e:#}"))?;
+        vault::write_file(&path, &bytes).map_err(|e| format!("{e:#}"))?;
+        Ok(format!("Backup saved to {}", path.display()))
+    }
+
+    fn import_backup(&mut self) -> Result<String, String> {
+        let Some(key) = &self.key else { return Err("Vault is locked".into()) };
+        let Some(path) = rfd::FileDialog::new()
+            .set_title("Import backup")
+            .add_filter("Vault backup", &["lolvault"])
+            .pick_file()
+        else {
+            return Err("Import cancelled".into());
+        };
+        let bytes = std::fs::read(&path).map_err(|e| format!("Could not read {}: {e}", path.display()))?;
+        match vault::decrypt(&bytes, key) {
+            Ok(theirs) => Ok(self.merge_backup(&theirs)),
+            Err(vault::OpenError::DifferentSalt) => {
+                self.settings_ui.import_bytes = Some(bytes);
+                self.settings_ui.import_pw.clear();
+                Err("This backup has a different master password — enter it below".into())
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Merge a backup into the vault (keeping the current master password).
+    fn merge_backup(&mut self, theirs: &VaultContents) -> String {
+        let before = self.vault.live_count();
+        self.vault = vault::merge(&self.vault, theirs);
+        self.persist();
+        if self.settings.sync.enabled() {
+            self.sync_due = Some(Instant::now());
+        }
+        let added = self.vault.live_count().saturating_sub(before);
+        format!("Backup imported — {added} new account(s), others merged")
+    }
+
+    fn switch_window(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.confirm_switch.clone() else { return };
+        let name = self.vault.get(&id).map(|a| a.label.clone()).unwrap_or_default();
+        let mut decision = None;
+        egui::Window::new("Game running")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size([360.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "A League game is running. Switching to \"{name}\" closes the game and the Riot Client. Continue?"
+                    ))
+                    .color(TEXT),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(egui::Button::new(RichText::new("Close game & switch").color(Color32::WHITE)).fill(DANGER).min_size(Vec2::new(150.0, 30.0)))
+                        .clicked()
+                    {
+                        decision = Some(true);
+                    }
+                    if ui.add(secondary_button("Cancel")).clicked() {
+                        decision = Some(false);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            decision = Some(false);
+        }
+        match decision {
+            Some(true) => {
+                self.confirm_switch = None;
+                self.start_login(ctx, &id, true);
+            }
+            Some(false) => self.confirm_switch = None,
+            None => {}
+        }
     }
 
     fn delete_window(&mut self, ctx: &egui::Context) {
@@ -1195,9 +1678,53 @@ enum SettingsAction {
     Connect,
     ChangePassword,
     Forget,
+    SaveRiotKey,
+    RemoveRiotKey,
+    ExportBackup,
+    ImportBackup,
+    ImportWithPassword,
 }
 
 // ---------- widgets & helpers ----------
+
+/// Copy to the clipboard. Secrets stay out of Windows clipboard history and
+/// cloud sync, and are cleared after 30 s if nothing else was copied since.
+fn copy_to_clipboard(text: String, secret: bool) -> Result<(), String> {
+    let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+    if !secret {
+        return cb.set_text(text).map_err(|e| e.to_string());
+    }
+    #[cfg(windows)]
+    {
+        use arboard::SetExtWindows;
+        cb.set().exclude_from_history().exclude_from_cloud().text(text.clone()).map_err(|e| e.to_string())?;
+    }
+    #[cfg(not(windows))]
+    cb.set_text(text.clone()).map_err(|e| e.to_string())?;
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(30));
+        if let Ok(mut cb) = arboard::Clipboard::new() {
+            if cb.get_text().is_ok_and(|t| t == text) {
+                let _ = cb.clear();
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Unix seconds → "YYYY-MM-DD" (UTC).
+fn date_string(secs: u64) -> String {
+    let z = (secs / 86_400) as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
 
 fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(BG).strong())
@@ -1327,4 +1854,34 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
     eframe::run_native("Account Launcher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dates() {
+        assert_eq!(date_string(0), "1970-01-01");
+        assert_eq!(date_string(951_782_400), "2000-02-29");
+        assert_eq!(date_string(1_796_515_200), "2026-12-06");
+    }
+
+    #[test]
+    fn search_matches_rank_and_riot_id() {
+        let a = VaultAccount {
+            label: "Main".into(),
+            riot_id: "Kalle#EUW".into(),
+            stats: Some(RankStats {
+                solo: Some(vault::Rank { tier: "GOLD".into(), division: "II".into(), lp: 5, ..Default::default() }),
+                level: 30,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(matches_search(&a, "kalle"));
+        assert!(matches_search(&a, "gold"));
+        assert!(!matches_search(&a, "diamond"));
+        assert_eq!(rank_line(a.stats.as_ref().unwrap()), "Gold II · 5 LP · Lv 30");
+    }
 }

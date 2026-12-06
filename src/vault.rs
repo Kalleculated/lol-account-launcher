@@ -50,6 +50,38 @@ pub struct VaultAccount {
     /// Tombstone, kept so a delete propagates to other PCs.
     #[serde(default)]
     pub deleted: bool,
+    /// Shown at the top of the list.
+    #[serde(default)]
+    pub pinned: bool,
+    /// "Name#TAG"; filled from the client after a login, or typed in.
+    #[serde(default)]
+    pub riot_id: String,
+    /// Last known rank/level. Merged by its own `checked_at`, not `updated_at`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats: Option<RankStats>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RankStats {
+    pub level: u32,
+    pub solo: Option<Rank>,
+    pub flex: Option<Rank>,
+    /// Riot's account id, cached so API refreshes skip the Riot ID lookup.
+    pub puuid: String,
+    pub checked_at: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rank {
+    /// "GOLD", "MASTER", …
+    pub tier: String,
+    /// "I".."IV"; empty for Master and above.
+    pub division: String,
+    pub lp: i32,
+    pub wins: u32,
+    pub losses: u32,
 }
 
 impl VaultContents {
@@ -86,6 +118,8 @@ impl VaultContents {
             a.password.clear();
             a.username.clear();
             a.note.clear();
+            a.riot_id.clear();
+            a.stats = None;
         }
     }
 
@@ -107,6 +141,11 @@ pub fn merge(local: &VaultContents, remote: &VaultContents) -> VaultContents {
             Some(r) => {
                 let mut win = if r.updated_at > l.updated_at { r.clone() } else { l.clone() };
                 win.last_used = l.last_used.max(r.last_used);
+                let checked = |s: &Option<RankStats>| s.as_ref().map(|s| s.checked_at);
+                win.stats = if checked(&r.stats) > checked(&l.stats) { r.stats.clone() } else { l.stats.clone() };
+                if win.deleted {
+                    win.stats = None;
+                }
                 out.push(win);
             }
         }
@@ -472,6 +511,21 @@ pub(crate) mod tests {
         let m = merge(&contents(vec![l]), &contents(vec![r]));
         assert_eq!(m.accounts[0].last_used, Some(200));
         assert_eq!(m.accounts[0].updated_at, 9);
+    }
+
+    #[test]
+    fn merge_stats_newest_check_wins() {
+        let stats = |t| Some(RankStats { level: t as u32, checked_at: t, ..Default::default() });
+        let mut l = acc("a", 9);
+        l.stats = stats(100);
+        let mut r = acc("a", 1);
+        r.stats = stats(200);
+        let m = merge(&contents(vec![l.clone()]), &contents(vec![r]));
+        assert_eq!(m.accounts[0].stats.as_ref().unwrap().checked_at, 200);
+        assert_eq!(m.accounts[0].label, l.label);
+        // Local stats are kept when the remote has none.
+        let m = merge(&contents(vec![l]), &contents(vec![acc("a", 50)]));
+        assert_eq!(m.accounts[0].stats.as_ref().unwrap().checked_at, 100);
     }
 
     #[test]

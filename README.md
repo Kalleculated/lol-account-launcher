@@ -27,9 +27,32 @@ Binary: `target\release\lol-login.exe`
   starts the Riot Client, waits for its window, then types username → Tab → password → Enter.
   League starts automatically afterwards (toggle in Settings).
 
+- Switching accounts while already logged in is fine: the Riot Client and League are
+  closed first and the launcher waits until they are gone. If a game is running, it asks
+  before closing it.
+
+## Ranks
+
+- With "Start League after login" on, rank (Solo/Flex), LP and level are read from the
+  League client after each login, and the Riot ID is filled in automatically.
+- Optional: paste a Riot API key (developer.riotgames.com) in Settings to refresh all
+  accounts with a Riot ID at once (🔄 in the header, and automatically every 30 min on
+  start). Personal dev keys expire after 24 h. The key stays in Windows Credential
+  Manager and is never synced or committed.
+
+## Backup
+
+- Settings → Backup → "Export backup…" writes an encrypted `.lolvault` file (same master
+  password). "Import backup…" merges one back in; a backup with another master password
+  asks for it.
+
 ## Tips
 
 - If the typing happens before the login screen is ready, raise the delay in Settings (⚙).
 - Don't touch mouse/keyboard for the few seconds while it types.
 - Double-click a card to log in.
 - Accounts with 2FA still need the code entered manually.
+- Ctrl+F searches by name, username, Riot ID, region, note or rank (e.g. "gold"); Esc clears.
+- ☆ pins an account to the top.
+- ⋯ on a card copies username, password or Riot ID. Copied passwords stay out of the
+  Windows clipboard history and are cleared after 30 s.

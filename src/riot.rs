@@ -2,6 +2,7 @@
 //! typing the credentials into the window (Riot's local login API is
 //! captcha-protected, so typing is the reliable route).
 
+#[cfg(not(windows))]
 use anyhow::Result;
 use std::time::Duration;
 
@@ -12,6 +13,8 @@ pub struct LoginRequest {
     pub client_path: String,
     pub delay: Duration,
     pub launch_league: bool,
+    /// Also close a running game (League of Legends.exe).
+    pub close_game: bool,
 }
 
 #[cfg(not(windows))]
@@ -19,8 +22,18 @@ pub fn login(_req: LoginRequest, _status: impl Fn(&str)) -> Result<()> {
     anyhow::bail!("Login automation is only supported on Windows")
 }
 
+#[cfg(not(windows))]
+pub fn game_running() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn league_dir() -> Option<std::path::PathBuf> {
+    None
+}
+
 #[cfg(windows)]
-pub use win::login;
+pub use win::{game_running, league_dir, login};
 
 #[cfg(windows)]
 mod win {
@@ -35,8 +48,11 @@ mod win {
         time::{Duration, Instant},
     };
     use windows_sys::Win32::{
-        Foundation::{CloseHandle, HWND, LPARAM, RECT},
+        Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM, RECT},
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+        },
         System::Threading::{
             AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_NAME_WIN32,
             PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
@@ -61,6 +77,7 @@ mod win {
         "RiotClientServices.exe",
         "RiotClientCrashHandler.exe",
     ];
+    const GAME_PROCESS: &str = "League of Legends.exe";
 
     pub fn login(req: LoginRequest, status: impl Fn(&str)) -> Result<()> {
         let mut log = Log::new();
@@ -69,9 +86,26 @@ mod win {
             log.line(msg.to_string());
         };
 
-        step(&mut log, "Closing Riot Client…");
-        kill_riot();
-        sleep(Duration::from_millis(1500));
+        let mut targets: Vec<&str> = RIOT_PROCESSES.to_vec();
+        if req.close_game {
+            targets.push(GAME_PROCESS);
+        }
+        if running(&targets) {
+            step(&mut log, "Closing Riot Client and League…");
+            kill(&targets);
+            // Wait until they are really gone, otherwise the new client can pick
+            // up the dying one's session.
+            let start = Instant::now();
+            while running(&targets) && start.elapsed() < Duration::from_secs(20) {
+                sleep(Duration::from_millis(250));
+            }
+            log.line(format!(
+                "closed after {:.1}s, still running: {}",
+                start.elapsed().as_secs_f32(),
+                running(&targets)
+            ));
+            sleep(Duration::from_millis(800));
+        }
 
         // Drop any "stay signed in" session so the client opens on the login screen.
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -122,12 +156,64 @@ mod win {
         Ok(())
     }
 
-    fn kill_riot() {
-        for p in RIOT_PROCESSES {
+    fn kill(names: &[&str]) {
+        for p in names {
             let _ = Command::new("taskkill")
                 .args(["/F", "/IM", p])
                 .creation_flags(CREATE_NO_WINDOW)
                 .output();
+        }
+    }
+
+    /// (pid, exe name) of every running process.
+    fn processes() -> Vec<(u32, String)> {
+        let mut out = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return out;
+            }
+            let mut e = PROCESSENTRY32W { dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32, ..Default::default() };
+            let mut ok = Process32FirstW(snap, &mut e);
+            while ok != 0 {
+                let len = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..len])));
+                ok = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+        }
+        out
+    }
+
+    fn running(names: &[&str]) -> bool {
+        processes().iter().any(|(_, n)| names.iter().any(|x| n.eq_ignore_ascii_case(x)))
+    }
+
+    /// A League game (not just the client) is open.
+    pub fn game_running() -> bool {
+        running(&[GAME_PROCESS])
+    }
+
+    /// Install folder of the running League client (it holds the `lockfile`).
+    pub fn league_dir() -> Option<PathBuf> {
+        processes()
+            .into_iter()
+            .filter(|(_, n)| n.eq_ignore_ascii_case("LeagueClientUx.exe") || n.eq_ignore_ascii_case("LeagueClient.exe"))
+            .find_map(|(pid, _)| full_path(pid))
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+    }
+
+    fn full_path(pid: u32) -> Option<PathBuf> {
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = [0u16; 520];
+            let mut len = buf.len() as u32;
+            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+            CloseHandle(h);
+            (ok != 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len as usize])))
         }
     }
 
@@ -192,21 +278,9 @@ mod win {
     }
 
     fn exe_of(pid: u32) -> String {
-        unsafe {
-            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-            if h.is_null() {
-                return String::new();
-            }
-            let mut buf = [0u16; 520];
-            let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
-            CloseHandle(h);
-            if ok == 0 {
-                return String::new();
-            }
-            let full = String::from_utf16_lossy(&buf[..len as usize]);
-            full.rsplit('\\').next().unwrap_or("").to_string()
-        }
+        full_path(pid)
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default()
     }
 
     fn pid_of(hwnd: HWND) -> u32 {

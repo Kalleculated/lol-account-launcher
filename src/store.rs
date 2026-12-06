@@ -13,6 +13,7 @@ use std::{
 const KEYRING_SERVICE: &str = "lol-account-launcher";
 const TOKEN_ENTRY: &str = "github-token";
 const KEY_ENTRY: &str = "vault-key";
+const RIOT_KEY_ENTRY: &str = "riot-api-key";
 pub const DEFAULT_REMOTE_PATH: &str = "vault.lolvault";
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -182,6 +183,7 @@ pub fn migrate_legacy(
             last_used: a.last_used,
             updated_at: now,
             deleted: false,
+            ..Default::default()
         });
     }
     contents.normalize(now);
@@ -245,6 +247,18 @@ pub fn set_github_token(token: &str) -> Result<()> {
 
 pub fn delete_github_token() {
     delete_secret(TOKEN_ENTRY)
+}
+
+pub fn riot_api_key() -> Option<String> {
+    get_secret(RIOT_KEY_ENTRY).filter(|t| !t.is_empty())
+}
+
+pub fn set_riot_api_key(key: &str) -> Result<()> {
+    set_secret(RIOT_KEY_ENTRY, key.trim())
+}
+
+pub fn delete_riot_api_key() {
+    delete_secret(RIOT_KEY_ENTRY)
 }
 
 pub fn remembered_key() -> Option<VaultKey> {
