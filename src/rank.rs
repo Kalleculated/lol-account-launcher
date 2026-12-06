@@ -1,10 +1,12 @@
 //! Rank and level, read either from the running League client (right after a
 //! login, no key needed) or from Riot's public API with a personal key.
 
-use crate::vault::{Rank, RankStats};
+use crate::vault::{MmrEstimate, Rank, RankStats};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// What the client knows about the account that is logged in.
@@ -97,6 +99,7 @@ pub fn parse_client(me: &Value, ranked: &Value, now: u64) -> Result<ClientInfo> 
             flex: queue("RANKED_FLEX_SR"),
             puuid: me["puuid"].as_str().unwrap_or_default().to_string(),
             checked_at: now,
+            mmr: None,
         },
     })
 }
@@ -171,22 +174,68 @@ fn encode(s: &str) -> String {
 pub struct Api {
     agent: ureq::Agent,
     key: String,
+    /// When recent requests went out, to stay under the development key's
+    /// limits (20 per second, 100 per 2 minutes).
+    sent: Mutex<VecDeque<Instant>>,
+    /// League entries already fetched in this run, by puuid (duo partners share lobbies).
+    entries: Mutex<HashMap<String, Value>>,
 }
 
 impl Api {
     pub fn new(key: &str) -> Self {
-        Self { agent: agent(false), key: key.trim().to_string() }
+        Self { agent: agent(false), key: key.trim().to_string(), sent: Mutex::default(), entries: Mutex::default() }
+    }
+
+    /// Wait until one more request fits the rate limits.
+    fn throttle(&self) {
+        const LIMITS: [(Duration, usize); 2] = [(Duration::from_secs(1), 18), (Duration::from_secs(121), 95)];
+        loop {
+            let mut sent = self.sent.lock().unwrap();
+            let now = Instant::now();
+            while sent.front().is_some_and(|t| now.duration_since(*t) > LIMITS[1].0) {
+                sent.pop_front();
+            }
+            let wait = LIMITS
+                .iter()
+                .filter_map(|&(window, max)| {
+                    let recent: Vec<_> = sent.iter().filter(|t| now.duration_since(**t) < window).collect();
+                    (recent.len() >= max).then(|| window.saturating_sub(now.duration_since(*recent[recent.len() - max])))
+                })
+                .max();
+            match wait {
+                None => {
+                    sent.push_back(now);
+                    return;
+                }
+                Some(w) => {
+                    drop(sent);
+                    std::thread::sleep(w + Duration::from_millis(50));
+                }
+            }
+        }
     }
 
     fn get(&self, url: &str, what: &str) -> Result<Value> {
-        let (status, v) = get_json(self.agent.get(url).header("X-Riot-Token", &self.key))?;
-        match status {
-            200 => Ok(v),
-            401 | 403 => bail!("Riot API key is invalid or expired — paste a new one in Settings"),
-            404 => bail!("{what} not found"),
-            429 => bail!("Riot API rate limit — try again in a minute"),
-            s => bail!("Riot API answered {s}"),
+        for attempt in 0..2 {
+            self.throttle();
+            let mut resp = self.agent.get(url).header("X-Riot-Token", &self.key).call().map_err(|e| anyhow!("{e}"))?;
+            let status = resp.status().as_u16();
+            if status == 429 && attempt == 0 {
+                // Someone else used the key too: wait as long as Riot asks (up to 2 minutes).
+                let secs = resp.headers().get("Retry-After").and_then(|v| v.to_str().ok()?.trim().parse().ok()).unwrap_or(10u64);
+                std::thread::sleep(Duration::from_secs(secs.min(120) + 1));
+                continue;
+            }
+            let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
+            return match status {
+                200 => Ok(serde_json::from_str(&text).unwrap_or(Value::Null)),
+                401 | 403 => bail!("Riot API key is invalid or expired — paste a new one in Settings"),
+                404 => bail!("{what} not found"),
+                429 => bail!("Riot API rate limit — try again in a minute"),
+                s => bail!("Riot API answered {s}"),
+            };
         }
+        unreachable!()
     }
 
     /// Rank and level of one account. `puuid` may be empty (looked up from the Riot ID).
@@ -210,6 +259,41 @@ impl Api {
         let entries = self.get(&format!("{base}/league/v4/entries/by-puuid/{puuid}"), "ranked entries")?;
         Ok(parse_entries(&summoner, &entries, &puuid, now))
     }
+
+    /// League entries of any player, cached for the life of this `Api`.
+    fn entries_of(&self, platform: &str, puuid: &str) -> Result<Value> {
+        if let Some(v) = self.entries.lock().unwrap().get(puuid) {
+            return Ok(v.clone());
+        }
+        let v = self.get(&format!("https://{platform}.api.riotgames.com/lol/league/v4/entries/by-puuid/{puuid}"), "ranked entries")?;
+        self.entries.lock().unwrap().insert(puuid.to_string(), v.clone());
+        Ok(v)
+    }
+
+    /// Estimated MMR from the account's last ranked game. When no newer game
+    /// was played than the one `prev` came from, `prev` is kept (one request).
+    pub fn mmr(&self, region: &str, puuid: &str, prev: Option<&MmrEstimate>) -> Result<Option<MmrEstimate>> {
+        let platform = platform(region).context("set the account's region first")?;
+        let base = format!("https://{}.api.riotgames.com/lol/match/v5/matches", match_host(region));
+        let ids = self.get(&format!("{base}/by-puuid/{puuid}/ids?type=ranked&start=0&count=1"), "match history")?;
+        let Some(id) = ids.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) else {
+            return Ok(prev.cloned());
+        };
+        if let Some(p) = prev.filter(|p| p.match_id == id) {
+            return Ok(Some(p.clone()));
+        }
+        let game = self.get(&format!("{base}/{id}"), "last ranked game")?;
+        let queue = game["info"]["queueId"].as_u64().unwrap_or(0) as u32;
+        let mut scores = Vec::new();
+        for other in lobby(&game, puuid) {
+            match self.entries_of(platform, other) {
+                Ok(entries) => scores.extend(lobby_score(&entries, queue)),
+                Err(e) if e.to_string().ends_with("not found") => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Some(estimate(id, &game, puuid, &scores)))
+    }
 }
 
 pub fn parse_entries(summoner: &Value, entries: &Value, puuid: &str, now: u64) -> RankStats {
@@ -225,6 +309,88 @@ pub fn parse_entries(summoner: &Value, entries: &Value, puuid: &str, now: u64) -
         flex: queue("RANKED_FLEX_SR"),
         puuid: puuid.to_string(),
         checked_at: now,
+        mmr: None,
+    }
+}
+
+
+// ---------- MMR estimate ----------
+
+/// Regional host for match-v5 (differs from account-v1 for OCE and SEA).
+fn match_host(region: &str) -> &'static str {
+    match region {
+        "NA" | "BR" | "LAN" | "LAS" => "americas",
+        "KR" | "JP" => "asia",
+        "OCE" | "SEA" | "TW" | "VN" => "sea",
+        _ => "europe",
+    }
+}
+
+/// The other players of a match (puuids), without `me` and bots.
+fn lobby<'a>(game: &'a Value, me: &str) -> Vec<&'a str> {
+    game["info"]["participants"]
+        .as_array()
+        .map(|ps| ps.iter().filter_map(|p| p["puuid"].as_str()).filter(|p| *p != me && !p.is_empty() && *p != "BOT").collect())
+        .unwrap_or_default()
+}
+
+/// A player's rank as a score, preferring the queue the game was played in.
+fn lobby_score(entries: &Value, queue: u32) -> Option<i32> {
+    let (first, second) = if queue == 440 { ("RANKED_FLEX_SR", "RANKED_SOLO_5x5") } else { ("RANKED_SOLO_5x5", "RANKED_FLEX_SR") };
+    let find = |q: &str| {
+        entries.as_array()?.iter().find(|e| e["queueType"] == q).and_then(|e| {
+            rank_from(e["tier"].as_str(), e["rank"].as_str(), &e["leaguePoints"], &e["wins"], &e["losses"])
+        })
+    };
+    find(first).or_else(|| find(second)).map(|r| score(&r))
+}
+
+fn estimate(id: &str, game: &Value, me: &str, scores: &[i32]) -> MmrEstimate {
+    let info = &game["info"];
+    let ended = info["gameEndTimestamp"].as_u64().or_else(|| info["gameCreation"].as_u64()).unwrap_or(0);
+    let win = info["participants"]
+        .as_array()
+        .and_then(|ps| ps.iter().find(|p| p["puuid"] == me))
+        .and_then(|p| p["win"].as_bool())
+        .unwrap_or(false);
+    let players = scores.len() as i32;
+    MmrEstimate {
+        match_id: id.to_string(),
+        queue: info["queueId"].as_u64().unwrap_or(0) as u32,
+        played_at: ended / 1000,
+        score: if players == 0 { 0 } else { (scores.iter().sum::<i32>() + players / 2) / players },
+        players: players as u32,
+        win,
+    }
+}
+
+const TIERS: [&str; 7] = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND"];
+const DIVISIONS: [&str; 4] = ["IV", "III", "II", "I"];
+/// Master 0 LP; Grandmaster and Challenger are Master with more LP.
+const APEX: i32 = 400 * TIERS.len() as i32;
+
+/// 100 per division: Iron IV 0 LP = 0, Gold IV 0 LP = 1200, Master 0 LP = 2800.
+pub fn score(r: &Rank) -> i32 {
+    match TIERS.iter().position(|t| *t == r.tier) {
+        Some(t) => {
+            let d = DIVISIONS.iter().position(|d| *d == r.division).unwrap_or(0) as i32;
+            t as i32 * 400 + d * 100 + r.lp.clamp(0, 100)
+        }
+        None => APEX + r.lp.max(0),
+    }
+}
+
+/// The rank a score stands for ("Master" for every score from Master up).
+pub fn rank_of_score(s: i32) -> Rank {
+    let s = s.max(0);
+    if s >= APEX {
+        return Rank { tier: "MASTER".into(), lp: s - APEX, ..Default::default() };
+    }
+    Rank {
+        tier: TIERS[(s / 400) as usize].into(),
+        division: DIVISIONS[(s % 400 / 100) as usize].into(),
+        lp: s % 100,
+        ..Default::default()
     }
 }
 
@@ -301,5 +467,50 @@ mod tests {
         assert_eq!(platform("EUW"), Some("euw1"));
         assert_eq!(platform(""), None);
         assert_eq!(regional("KR"), "asia");
+        assert_eq!(match_host("OCE"), "sea");
+        assert_eq!(match_host("EUW"), "europe");
+        assert_eq!(match_host("LAN"), "americas");
+    }
+
+    fn rank(tier: &str, division: &str, lp: i32) -> Rank {
+        Rank { tier: tier.into(), division: division.into(), lp, ..Default::default() }
+    }
+
+    #[test]
+    fn scores() {
+        assert_eq!(score(&rank("IRON", "IV", 0)), 0);
+        assert_eq!(score(&rank("GOLD", "II", 54)), 1454);
+        assert_eq!(score(&rank("DIAMOND", "I", 99)), 2799);
+        assert_eq!(score(&rank("MASTER", "", 0)), 2800);
+        assert_eq!(score(&rank("CHALLENGER", "", 1200)), 4000);
+        // Back and forth.
+        for s in [0, 99, 100, 1454, 2799, 2800, 3333] {
+            assert_eq!(score(&rank_of_score(s)), s);
+        }
+        assert_eq!(describe(&rank_of_score(1454)), "Gold II · 54 LP");
+        assert_eq!(describe(&rank_of_score(3050)), "Master · 250 LP");
+        assert_eq!(describe(&rank_of_score(-5)), "Iron IV · 0 LP");
+    }
+
+    #[test]
+    fn lobby_estimate() {
+        let player = |p: &str, win: bool| json!({"puuid": p, "win": win});
+        let game = json!({"info": {"queueId": 440, "gameEndTimestamp": 1_700_000_000_000u64, "participants": [
+            player("me", true), player("a", true), player("BOT", false), player("b", false),
+        ]}});
+        assert_eq!(lobby(&game, "me"), vec!["a", "b"]);
+        // Flex game: flex rank counts first, solo when there is no flex rank.
+        let a = json!([
+            {"queueType": "RANKED_SOLO_5x5", "tier": "GOLD", "rank": "I", "leaguePoints": 0},
+            {"queueType": "RANKED_FLEX_SR", "tier": "SILVER", "rank": "I", "leaguePoints": 50},
+        ]);
+        let b = json!([{"queueType": "RANKED_SOLO_5x5", "tier": "PLATINUM", "rank": "IV", "leaguePoints": 10}]);
+        assert_eq!(lobby_score(&a, 440), Some(1150));
+        assert_eq!(lobby_score(&a, 420), Some(1500));
+        assert_eq!(lobby_score(&b, 440), Some(1610));
+        assert_eq!(lobby_score(&json!([]), 420), None);
+        let e = estimate("EUW1_1", &game, "me", &[1150, 1610]);
+        assert_eq!((e.queue, e.played_at, e.score, e.players, e.win), (440, 1_700_000_000, 1380, 2, true));
+        assert_eq!(estimate("x", &game, "me", &[]).players, 0);
     }
 }

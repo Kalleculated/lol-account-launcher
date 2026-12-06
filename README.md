@@ -115,6 +115,20 @@ Binary: `target\release\lol-login.exe`
 - Optional: a Riot API key refreshes all accounts with a Riot ID at once: see
   [Setup](#3-optional-riot-api-key-for-rank-refresh).
 
+### Estimated MMR
+
+With a Riot API key, each refresh also estimates the account's MMR from its last ranked game
+(Solo/Duo or Flex), the way op.gg and DPM.LOL do: the average current rank of the other players
+in that game, shown as e.g. `MMR ≈ Emerald I`. It's green when the lobby was clearly above the
+account's rank, red when below; hover for details (lobby rank with LP, win/loss, how far from your
+rank). Riot doesn't publish MMR, so this is only a guess, based on the players' ranks now (not at
+game time). Unranked players are left out, and at least 3 ranked players are needed.
+
+A new game costs about 11 extra API requests per account (match + the other players' ranks); the
+launcher spaces requests out to stay within the development key's limits, so refreshing many
+accounts after new games can take a minute or two. Turn it off under Settings → Riot API key →
+**Estimate MMR from the last ranked game**.
+
 ## Updates
 
 The launcher checks GitHub for a newer release on start (Settings can turn this off). When one is

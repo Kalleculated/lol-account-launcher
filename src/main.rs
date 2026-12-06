@@ -745,13 +745,14 @@ impl App {
         let Some(key) = store::riot_api_key() else {
             return self.set_status(Status::Err("Add a Riot API key in Settings to refresh ranks".into()));
         };
-        let jobs: Vec<(String, String, String, String)> = self
+        let jobs: Vec<(String, String, String, String, Option<vault::MmrEstimate>)> = self
             .vault
             .live()
             .filter(|a| !a.riot_id.trim().is_empty())
             .map(|a| {
                 let puuid = a.stats.as_ref().map(|s| s.puuid.clone()).unwrap_or_default();
-                (a.id.clone(), a.region.clone(), a.riot_id.clone(), puuid)
+                let mmr = a.stats.as_ref().and_then(|s| s.mmr.clone());
+                (a.id.clone(), a.region.clone(), a.riot_id.clone(), puuid, mmr)
             })
             .collect();
         if jobs.is_empty() {
@@ -767,17 +768,34 @@ impl App {
             r.refreshing = true;
         }
         let ranks = self.ranks.clone();
+        let show_mmr = self.settings.show_mmr;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let api = rank::Api::new(&key);
-            for (id, region, riot_id, puuid) in jobs {
+            for (id, region, riot_id, puuid, mut mmr) in jobs {
                 let mut res = api.stats(&region, &riot_id, &puuid, store::now());
                 if res.is_err() && !puuid.is_empty() {
                     // Cached id may be stale (region changed): look it up again.
                     res = api.stats(&region, &riot_id, "", store::now());
                 }
+                // Estimated MMR from the last ranked game. On error the old one stays.
+                let mut mmr_err = None;
+                if let Ok(s) = &mut res && show_mmr {
+                    if s.puuid != puuid {
+                        mmr = None;
+                    }
+                    match api.mmr(&region, &s.puuid, mmr.as_ref()) {
+                        Ok(m) => mmr = m,
+                        Err(e) => mmr_err = Some(format!("{riot_id} (MMR): {e:#}")),
+                    }
+                    s.mmr = mmr;
+                }
                 let stats = res.map_err(|e| format!("{riot_id}: {e:#}"));
-                let fatal = matches!(&stats, Err(e) if e.contains("API key") || e.contains("rate limit"));
+                let fatal = matches!(&stats, Err(e) if e.contains("API key") || e.contains("rate limit"))
+                    || mmr_err.as_ref().is_some_and(|e| e.contains("API key") || e.contains("rate limit"));
+                if let Some(e) = mmr_err {
+                    ranks.lock().unwrap().results.push(RankResult { id: id.clone(), riot_id: None, stats: Err(e) });
+                }
                 ranks.lock().unwrap().results.push(RankResult { id, riot_id: None, stats });
                 ctx.request_repaint();
                 if fatal {
@@ -802,7 +820,12 @@ impl App {
         for r in results {
             let Some(acc) = self.vault.get_mut(&r.id) else { continue };
             match r.stats {
-                Ok(stats) => {
+                Ok(mut stats) => {
+                    // A client lookup has no MMR estimate: keep the last one.
+                    let old = acc.stats.as_ref().filter(|o| o.puuid == stats.puuid || o.puuid.is_empty());
+                    if stats.mmr.is_none() {
+                        stats.mmr = old.and_then(|o| o.mmr.clone());
+                    }
                     if let Some(rid) = r.riot_id.filter(|rid| *rid != acc.riot_id) {
                         acc.label = rid.clone();
                         acc.riot_id = rid;
@@ -1336,7 +1359,7 @@ impl eframe::App for App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for acc in list {
-                                    let a = account_card(ui, acc, busy, self.settings.launch_league, &self.settings.links, &mut self.icons);
+                                    let a = account_card(ui, acc, busy, self.settings.launch_league, self.settings.show_mmr, &self.settings.links, &mut self.icons);
                                     if !matches!(a, CardAction::None) {
                                         card_action = Some((acc.id.clone(), a));
                                     }
@@ -1440,6 +1463,53 @@ fn rank_title(s: &RankStats) -> String {
     }
 }
 
+/// The MMR estimate worth showing: from at least 3 ranked players.
+fn mmr_of(s: &RankStats) -> Option<&vault::MmrEstimate> {
+    s.mmr.as_ref().filter(|m| m.players >= 3)
+}
+
+/// The account's own rank in the queue the estimate's game was played in.
+fn own_rank<'a>(s: &'a RankStats, m: &vault::MmrEstimate) -> Option<&'a vault::Rank> {
+    if m.queue == 440 { s.flex.as_ref() } else { s.solo.as_ref() }
+}
+
+/// "MMR ≈ Emerald II"
+fn mmr_title(m: &vault::MmrEstimate) -> String {
+    let r = rank::rank_of_score(m.score);
+    let t = rank::tier_name(&r.tier);
+    if r.division.is_empty() { format!("MMR ≈ {t}") } else { format!("MMR ≈ {t} {}", r.division) }
+}
+
+/// Green when the lobby was clearly above the account's rank, red when below.
+fn mmr_color(s: &RankStats, m: &vault::MmrEstimate) -> Color32 {
+    match own_rank(s, m).map(|r| m.score - rank::score(r)) {
+        Some(d) if d >= 50 => Color32::from_rgb(110, 200, 130),
+        Some(d) if d <= -50 => Color32::from_rgb(230, 110, 110),
+        _ => MUTED,
+    }
+}
+
+fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
+    let queue = if m.queue == 440 { "Flex" } else { "Solo/Duo" };
+    let result = if m.win { "won" } else { "lost" };
+    let mut t = format!(
+        "Estimated MMR: {}\nAverage rank of the {} ranked players in your last {queue} game ({result}, {}).",
+        rank::describe(&rank::rank_of_score(m.score)),
+        m.players,
+        ago(m.played_at)
+    );
+    if let Some(r) = own_rank(s, m) {
+        let d = m.score - rank::score(r);
+        t.push_str(&match d {
+            -49..=49 => format!("\nAbout your {queue} rank."),
+            _ if d > 0 => format!("\nAbout {d} LP above your {queue} rank."),
+            _ => format!("\nAbout {} LP below your {queue} rank.", -d),
+        });
+    }
+    t.push_str("\nRiot doesn't publish MMR: this is a guess from the players' current ranks, like op.gg or DPM.LOL show.");
+    t
+}
+
 fn rank_tooltip(s: &RankStats) -> String {
     let queue = |name: &str, r: &Option<vault::Rank>| match r {
         Some(r) => format!("{name}: {} — {}", rank::describe(r), win_loss(r)),
@@ -1470,6 +1540,7 @@ fn account_card(
     acc: &VaultAccount,
     busy: bool,
     launch_league: bool,
+    show_mmr: bool,
     links: &links::LinkSettings,
     icons: &mut icons::Icons,
 ) -> CardAction {
@@ -1560,9 +1631,16 @@ fn account_card(
                             ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).strong())
                                 .on_hover_text(rank_tooltip(s));
                             let details = rank_details(s);
+                            let mmr = mmr_of(s).filter(|_| show_mmr);
                             if !details.is_empty() {
                                 ui.add_space(2.0);
-                                ui.add(egui::Label::new(RichText::new(details).color(MUTED).size(12.0)).truncate()).on_hover_text(rank_tooltip(s));
+                                let label = egui::Label::new(RichText::new(details).color(MUTED).size(12.0));
+                                ui.add(if mmr.is_some() { label } else { label.truncate() }).on_hover_text(rank_tooltip(s));
+                            }
+                            if let Some(m) = mmr {
+                                ui.label(RichText::new("·").color(MUTED).size(12.0));
+                                ui.add(egui::Label::new(RichText::new(mmr_title(m)).color(mmr_color(s, m)).size(12.0)).truncate())
+                                    .on_hover_text(mmr_tooltip(s, m));
                             }
                         }
                     });
@@ -1852,6 +1930,14 @@ impl App {
                             action = Some(SettingsAction::RemoveRiotKey);
                         }
                     });
+                    changed |= ui
+                        .checkbox(&mut s.show_mmr, "Estimate MMR from the last ranked game")
+                        .on_hover_text(
+                            "On refresh, averages the current ranks of the other players in each account's last \
+                             Solo/Duo or Flex game (like op.gg or DPM.LOL). Needs the key; about 11 extra requests \
+                             per account after a new game, so refreshing many accounts can take a minute or two.",
+                        )
+                        .changed();
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -2684,7 +2770,7 @@ fn write_demo_vault() {
             last_used: Some(now - ago_s),
             updated_at: now,
             pinned,
-            stats: Some(RankStats { profile_icon: icon, level, solo, checked_at: now, ..Default::default() }),
+            stats: Some(RankStats { profile_icon: icon, level, solo, checked_at: now, mmr: demo_mmr(i, now), ..Default::default() }),
             ..Default::default()
         });
     }
@@ -2692,6 +2778,13 @@ fn write_demo_vault() {
     vault::write_file(&store::vault_file(&dir), &vault::encrypt(&c, &key).unwrap()).unwrap();
     // Goes to the separate demo credential namespace (LOLVAULT_DATA_DIR is set).
     store::remember_key(&key).unwrap();
+}
+
+/// Demo MMR estimates: above, below and about the rank shown.
+#[cfg(test)]
+fn demo_mmr(i: usize, now: u64) -> Option<vault::MmrEstimate> {
+    let score = [2330, 1180, 0, 2380][i];
+    (i != 2).then(|| vault::MmrEstimate { match_id: format!("EUW1_{i}"), queue: 420, played_at: now - 5_400, score, players: 9, win: i == 0 })
 }
 
 /// Renders assets/icon.svg to assets/icon.ico (16–256 px) and assets/icon.png.

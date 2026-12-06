@@ -72,6 +72,28 @@ pub struct RankStats {
     /// Riot's account id, cached so API refreshes skip the Riot ID lookup.
     pub puuid: String,
     pub checked_at: u64,
+    /// Estimated MMR from the last ranked game (Riot API only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mmr: Option<MmrEstimate>,
+}
+
+/// Riot doesn't publish MMR; like op.gg and DPM.LOL this guesses it from the
+/// average current rank of the other players in the last ranked game.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MmrEstimate {
+    /// Match it was computed from ("EUW1_123…"); a new game replaces it.
+    pub match_id: String,
+    /// 420 = Solo/Duo, 440 = Flex.
+    pub queue: u32,
+    /// When the game ended (unix seconds).
+    pub played_at: u64,
+    /// Average rank on one scale: 100 per division, Iron IV 0 LP = 0, Master 0 LP = 2800.
+    pub score: i32,
+    /// Ranked players the average is made of (of the other 9).
+    pub players: u32,
+    /// Whether the account won that game.
+    pub win: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

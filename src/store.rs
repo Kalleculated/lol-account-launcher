@@ -33,6 +33,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Start hidden in the tray.
     pub start_minimized: bool,
+    /// Estimate MMR from the last ranked game on rank refresh (Riot API key).
+    pub show_mmr: bool,
     pub sync: SyncConfig,
     /// Stats-site buttons shown on each account.
     pub links: crate::links::LinkSettings,
@@ -48,6 +50,7 @@ impl Default for Settings {
             check_updates: true,
             close_to_tray: true,
             start_minimized: false,
+            show_mmr: true,
             sync: SyncConfig::default(),
             links: Default::default(),
         }
