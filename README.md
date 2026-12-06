@@ -2,6 +2,15 @@
 
 Save multiple Riot accounts and log in with one click.
 
+## Download
+
+Grab `Account Launcher.exe` (or the zip) from the
+[latest release](https://github.com/Kalleculated/lol-account-launcher/releases/latest) — no install needed.
+The exe isn't code-signed, so Windows SmartScreen may warn the first time: **More info → Run anyway**.
+
+Not affiliated with or endorsed by Riot Games. It types your login into the Riot Client for you;
+use at your own risk. For rank refresh, use your own Riot API key (Settings); never share it.
+
 ## Build (Windows)
 
 ```
