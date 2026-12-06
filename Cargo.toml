@@ -12,7 +12,9 @@ chacha20poly1305 = "0.11.0"
 directories = "6.0.0"
 eframe = "0.38.0"
 getrandom = "0.4.3"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
+resvg = { version = "0.50.0", default-features = false }
 rfd = "0.18.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"

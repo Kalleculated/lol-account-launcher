@@ -92,6 +92,7 @@ pub fn parse_client(me: &Value, ranked: &Value, now: u64) -> Result<ClientInfo> 
         riot_id: if tag.is_empty() { name.to_string() } else { format!("{name}#{tag}") },
         stats: RankStats {
             level: me["summonerLevel"].as_u64().unwrap_or(0) as u32,
+            profile_icon: me["profileIconId"].as_u64().unwrap_or(0) as u32,
             solo: queue("RANKED_SOLO_5x5"),
             flex: queue("RANKED_FLEX_SR"),
             puuid: me["puuid"].as_str().unwrap_or_default().to_string(),
@@ -219,6 +220,7 @@ pub fn parse_entries(summoner: &Value, entries: &Value, puuid: &str, now: u64) -
     };
     RankStats {
         level: summoner["summonerLevel"].as_u64().unwrap_or(0) as u32,
+        profile_icon: summoner["profileIconId"].as_u64().unwrap_or(0) as u32,
         solo: queue("RANKED_SOLO_5x5"),
         flex: queue("RANKED_FLEX_SR"),
         puuid: puuid.to_string(),
@@ -259,7 +261,7 @@ mod tests {
 
     #[test]
     fn client_answer() {
-        let me = json!({"gameName": "Kalle", "tagLine": "EUW", "summonerLevel": 312, "puuid": "p-1"});
+        let me = json!({"gameName": "Kalle", "tagLine": "EUW", "summonerLevel": 312, "puuid": "p-1", "profileIconId": 5432});
         let ranked = json!({"queueMap": {
             "RANKED_SOLO_5x5": {"tier": "GOLD", "division": "II", "leaguePoints": 54, "wins": 10, "losses": 8},
             "RANKED_FLEX_SR": {"tier": "", "division": "NA", "leaguePoints": 0},
@@ -267,6 +269,7 @@ mod tests {
         let info = parse_client(&me, &ranked, 99).unwrap();
         assert_eq!(info.riot_id, "Kalle#EUW");
         assert_eq!(info.stats.level, 312);
+        assert_eq!(info.stats.profile_icon, 5432);
         assert_eq!(info.stats.puuid, "p-1");
         assert_eq!(info.stats.checked_at, 99);
         let solo = info.stats.solo.unwrap();

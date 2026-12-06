@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod icons;
 mod rank;
 mod riot;
 mod store;
@@ -151,6 +152,7 @@ struct App {
     auto_refreshed: bool,
     /// Cached so the keyring is not read every frame.
     has_riot_key: bool,
+    icons: icons::Icons,
     /// Bumped per login, so an older login's rank lookup knows it is stale.
     login_gen: Arc<AtomicU64>,
     status: Arc<Mutex<Status>>,
@@ -183,6 +185,7 @@ impl App {
             ranks: Arc::new(Mutex::new(RankShared::default())),
             auto_refreshed: false,
             has_riot_key: store::riot_api_key().is_some(),
+            icons: icons::Icons::new(store::data_dir().join("icons")),
             login_gen: Arc::new(AtomicU64::new(0)),
             status: Arc::new(Mutex::new(Status::Idle)),
             sync: Arc::new(Mutex::new(SyncShared::default())),
@@ -946,7 +949,7 @@ impl eframe::App for App {
                 }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for acc in accounts {
-                        let a = account_card(ui, acc, busy);
+                        let a = account_card(ui, acc, busy, &mut self.icons);
                         if !matches!(a, CardAction::None) {
                             card_action = Some((acc.id.clone(), a));
                         }
@@ -1026,16 +1029,25 @@ fn win_loss(r: &vault::Rank) -> String {
     format!("{}W {}L · {wr}% WR", r.wins, r.losses)
 }
 
-/// What follows the rank on a card: "10W 8L · 56% WR · Lv 312"
+/// What follows the rank on a card: "54 LP · 10W 8L · 56% WR"
 fn rank_details(s: &RankStats) -> String {
-    let mut parts = Vec::new();
-    if let Some(r) = s.solo.as_ref().or(s.flex.as_ref()) {
-        parts.push(win_loss(r));
+    match s.solo.as_ref().or(s.flex.as_ref()) {
+        Some(r) => format!("{} LP · {}", r.lp, win_loss(r)),
+        None => String::new(),
     }
-    if s.level > 0 {
-        parts.push(format!("Lv {}", s.level));
+}
+
+/// "Emerald III", "Master", "Gold I (Flex)", "Unranked"
+fn rank_title(s: &RankStats) -> String {
+    let title = |r: &vault::Rank| {
+        let t = rank::tier_name(&r.tier);
+        if r.division.is_empty() { t } else { format!("{t} {}", r.division) }
+    };
+    match (&s.solo, &s.flex) {
+        (Some(r), _) => title(r),
+        (None, Some(r)) => format!("{} (Flex)", title(r)),
+        (None, None) => "Unranked".into(),
     }
-    parts.join(" · ")
 }
 
 fn rank_tooltip(s: &RankStats) -> String {
@@ -1063,7 +1075,7 @@ fn tier_color(s: &RankStats) -> Color32 {
     }
 }
 
-fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction {
+fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, icons: &mut icons::Icons) -> CardAction {
     let mut action = CardAction::None;
     let id = ui.make_persistent_id(&acc.id);
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -1076,34 +1088,40 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
-                // Avatar
+                // Avatar: equipped summoner icon (letter while loading/unknown), level below.
                 let name = acc.display_name();
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 21.0, avatar_color(name));
-                ui.painter().circle_stroke(rect.center(), 21.0, Stroke::new(1.5, GOLD.gamma_multiply(0.7)));
-                let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, FontId::proportional(19.0), Color32::WHITE);
-                ui.add_space(8.0);
+                let ctx = ui.ctx().clone();
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                let profile = acc.stats.as_ref().map(|s| s.profile_icon).filter(|&i| i > 0);
+                match profile.and_then(|i| icons.get(&ctx, icons::Icon::Profile(i)).cloned()) {
+                    Some(tex) => {
+                        egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex))
+                            .corner_radius(24)
+                            .paint_at(ui, rect);
+                    }
+                    None => {
+                        ui.painter().circle_filled(rect.center(), 24.0, avatar_color(name));
+                        let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, FontId::proportional(20.0), Color32::WHITE);
+                    }
+                }
+                ui.painter().circle_stroke(rect.center(), 24.0, Stroke::new(1.5, GOLD.gamma_multiply(0.7)));
+                if let Some(level) = acc.stats.as_ref().map(|s| s.level).filter(|&l| l > 0) {
+                    let galley = ui.painter().layout_no_wrap(level.to_string(), FontId::proportional(10.0), TEXT);
+                    let pill = egui::Rect::from_center_size(
+                        egui::pos2(rect.center().x, rect.bottom() - 1.0),
+                        galley.size() + Vec2::new(10.0, 2.0),
+                    );
+                    ui.painter().rect(pill, CornerRadius::same(7), BG, Stroke::new(1.0, GOLD.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                    ui.painter().galley(pill.center() - galley.size() / 2.0, galley, TEXT);
+                }
+                ui.add_space(10.0);
 
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    let riot = (!acc.riot_id.is_empty()).then(|| rank::split_riot_id(&acc.riot_id)).flatten();
                     ui.horizontal(|ui| {
-                        // Riot ID: "Name" bold, "#TAG" muted right after it.
-                        ui.spacing_mut().item_spacing.x = 6.0;
-                        match name.rsplit_once('#').filter(|_| !acc.riot_id.is_empty()) {
-                            Some((game_name, tag)) => {
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 1.0;
-                                    ui.label(RichText::new(game_name).size(16.0).color(TEXT).strong());
-                                    ui.label(RichText::new(format!("#{tag}")).size(14.0).color(MUTED));
-                                });
-                            }
-                            None => {
-                                ui.label(RichText::new(name).size(16.0).color(TEXT).strong());
-                            }
-                        }
-                        if !acc.region.is_empty() {
-                            badge(ui, &acc.region);
-                        }
+                        ui.label(RichText::new(riot.map_or(name, |(n, _)| n)).size(16.0).color(TEXT).strong());
                         // Pin: always visible when pinned, otherwise on hover.
                         if acc.pinned || hovered {
                             let (icon, color, tip) =
@@ -1114,26 +1132,51 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction
                             }
                         }
                     });
+
+                    // "#TAG · EUW · [crest] Emerald III  54 LP · 10W 8L · 56% WR"
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let dot = |ui: &mut egui::Ui| ui.label(RichText::new("·").color(MUTED).size(12.5));
+                        let mut first = true;
+                        let mut sep = |ui: &mut egui::Ui| {
+                            if !std::mem::take(&mut first) {
+                                dot(ui);
+                            }
+                        };
+                        if let Some((_, tag)) = riot {
+                            sep(ui);
+                            ui.label(RichText::new(format!("#{tag}")).color(MUTED).size(12.5));
+                        }
+                        if !acc.region.is_empty() {
+                            sep(ui);
+                            ui.label(RichText::new(&acc.region).color(MUTED).size(12.5));
+                        }
+                        if let Some(s) = &acc.stats {
+                            sep(ui);
+                            let shown = s.solo.as_ref().or(s.flex.as_ref());
+                            let tier = shown.map(|r| r.tier.as_str()).unwrap_or("");
+                            if let Some(tex) = icons.get(&ctx, icons::crest(tier)).cloned() {
+                                ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(16.0)));
+                            }
+                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.5).strong())
+                                .on_hover_text(rank_tooltip(s));
+                            let details = rank_details(s);
+                            if !details.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(RichText::new(details).color(MUTED).size(12.0)).on_hover_text(rank_tooltip(s));
+                            }
+                        }
+                    });
+
                     let mut sub = acc.username.clone();
                     if !acc.note.is_empty() {
                         sub.push_str("  ·  ");
                         sub.push_str(&acc.note);
                     }
-                    ui.label(RichText::new(sub).color(MUTED).size(12.5));
-                    if let Some(s) = &acc.stats {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 6.0;
-                            ui.label(RichText::new(rank_line(s)).color(tier_color(s)).size(12.0).strong())
-                                .on_hover_text(rank_tooltip(s));
-                            let details = rank_details(s);
-                            if !details.is_empty() {
-                                ui.label(RichText::new(details).color(MUTED).size(12.0)).on_hover_text(rank_tooltip(s));
-                            }
-                        });
-                    }
                     if let Some(t) = acc.last_used {
-                        ui.label(RichText::new(format!("Last used {}", ago(t))).color(MUTED.gamma_multiply(0.8)).size(11.0));
+                        sub.push_str(&format!("  ·  used {}", ago(t)));
                     }
+                    ui.label(RichText::new(sub).color(MUTED.gamma_multiply(0.85)).size(11.5));
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1825,17 +1868,6 @@ fn field_label(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).color(MUTED).size(12.0));
 }
 
-fn badge(ui: &mut egui::Ui, text: &str) {
-    egui::Frame::new()
-        .fill(TEAL.gamma_multiply(0.18))
-        .stroke(Stroke::new(1.0, TEAL.gamma_multiply(0.6)))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 1))
-        .show(ui, |ui| {
-            ui.label(RichText::new(text).color(TEAL).size(10.5).strong());
-        });
-}
-
 fn avatar_color(seed: &str) -> Color32 {
     let h = seed.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ b as u32);
     let palette = [
@@ -1924,7 +1956,8 @@ mod tests {
         assert!(!matches_search(&a, "diamond"));
         let s = a.stats.as_ref().unwrap();
         assert_eq!(rank_line(s), "Gold II · 5 LP");
-        assert_eq!(rank_details(s), "0W 0L · Lv 30");
+        assert_eq!(rank_details(s), "5 LP · 0W 0L");
+        assert_eq!(rank_title(s), "Gold II");
         let r = vault::Rank { wins: 10, losses: 8, ..Default::default() };
         assert_eq!(win_loss(&r), "10W 8L · 56% WR");
         assert_eq!(a.display_name(), "Kalle#EUW");

@@ -64,6 +64,8 @@ pub struct VaultAccount {
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RankStats {
+    /// Equipped summoner icon (0 = unknown).
+    pub profile_icon: u32,
     pub level: u32,
     pub solo: Option<Rank>,
     pub flex: Option<Rank>,

@@ -36,6 +36,9 @@ Binary: `target\release\lol-login.exe`
 - Accounts are shown by their Riot ID (Name#TAG). With "Start League after login" on,
   rank (Solo/Flex), LP, wins/losses, win rate and level are read from the
   League client after each login, and the Riot ID is filled in automatically.
+- Cards show the equipped summoner icon with the level, then #TAG · server · rank crest.
+  Icons and crests are fetched once from CommunityDragon and cached in
+  `%APPDATA%olaccountlaunchernfigicons`.
 - Optional: paste a Riot API key (developer.riotgames.com) in Settings to refresh all
   accounts with a Riot ID at once (🔄 in the header, and automatically every 30 min on
   start). Personal dev keys expire after 24 h. The key stays in Windows Credential
