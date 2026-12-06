@@ -1,0 +1,4 @@
+/target
+*.exe
+login-debug.txt
+.claude/settings.local.json
