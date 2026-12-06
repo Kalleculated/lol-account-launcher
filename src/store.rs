@@ -29,6 +29,10 @@ pub struct Settings {
     pub close_after_login: bool,
     /// Look for a newer release on GitHub at start.
     pub check_updates: bool,
+    /// The window close button hides to the tray instead of quitting.
+    pub close_to_tray: bool,
+    /// Start hidden in the tray.
+    pub start_minimized: bool,
     pub sync: SyncConfig,
     /// Stats-site buttons shown on each account.
     pub links: crate::links::LinkSettings,
@@ -42,6 +46,8 @@ impl Default for Settings {
             launch_league: true,
             close_after_login: false,
             check_updates: true,
+            close_to_tray: true,
+            start_minimized: false,
             sync: SyncConfig::default(),
             links: Default::default(),
         }

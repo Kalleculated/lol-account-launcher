@@ -67,6 +67,21 @@ Settings → Profile links adds buttons next to Play that open an account on DPM
 U.GG, OP.GG or League of Graphs. They show for accounts with a Riot ID (and a region, except
 DPM). Site icons are fetched once via Google's favicon service and cached.
 
+## Tray
+
+The launcher puts an icon in the notification area. Left-click shows the window; right-click
+opens a menu with: Show/Hide, Quick login (pinned and recent accounts), Play last account,
+Refresh ranks (with a Riot API key), Sync now (with cloud sync), Lock vault, Check for updates,
+Start with Windows, and Quit. Quick login on a locked vault opens the window to unlock first.
+
+Settings:
+
+- **Close to tray** (on by default): the X button hides the window; Quit from the tray menu exits.
+  This also applies to "Close launcher after login".
+- **Start minimized to tray**: start without showing the window.
+- **Start with Windows**: adds an entry under `HKCU\…\CurrentVersion\Run` that starts the launcher
+  in the tray. Moving the exe breaks it; toggle it off and on again afterwards.
+
 ## Backup
 
 - Settings → Backup → "Export backup…" writes an encrypted `.lolvault` file (same master

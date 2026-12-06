@@ -6,6 +6,7 @@ mod rank;
 mod riot;
 mod store;
 mod update;
+mod tray;
 mod sync;
 mod vault;
 
@@ -186,10 +187,19 @@ struct App {
     generation: u64,
     update: Arc<Mutex<UpdateShared>>,
     show_update: bool,
+    tray: Option<tray::Tray>,
+    window_visible: bool,
+    /// Quit for real (tray Quit, update restart), not hide to the tray.
+    quitting: bool,
+    /// Cached "Start with Windows" state (read from the registry).
+    autostart: bool,
+    /// Frames until the start-in-tray hide: eframe shows the window after its
+    /// first paint no matter what, so it is hidden again right after.
+    hide_in: u8,
 }
 
 impl App {
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, start_hidden: bool) -> Self {
         apply_theme(&cc.egui_ctx);
         let dir = store::data_dir();
         let settings = Settings::load(&dir);
@@ -219,8 +229,21 @@ impl App {
             generation: 0,
             update: Arc::default(),
             show_update: false,
+            tray: None,
+            window_visible: !start_hidden,
+            quitting: false,
+            autostart: tray::autostart_enabled(),
+            hide_in: if start_hidden { 2 } else { 0 },
         };
         update::cleanup_old();
+        let icon = window_icon();
+        app.tray = tray::Tray::new(&cc.egui_ctx, icon.rgba.clone(), icon.width, icon.height);
+        if app.tray.is_none() && start_hidden {
+            // No tray to come back from: never stay invisible.
+            app.window_visible = true;
+            app.hide_in = 0;
+            cc.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
         if app.settings.check_updates {
             app.check_update(&cc.egui_ctx, false);
         }
@@ -336,17 +359,27 @@ impl App {
 
     /// Per frame: open the dialog when asked, restart once installed.
     fn poll_update(&mut self, ctx: &egui::Context) {
-        let mut u = self.update.lock().unwrap();
-        if std::mem::take(&mut u.prompt) {
+        let (prompt, installed) = {
+            let mut u = self.update.lock().unwrap();
+            let prompt = std::mem::take(&mut u.prompt);
+            let installed = match std::mem::take(&mut u.state) {
+                UpdateState::Installed(exe) => Some(exe),
+                other => {
+                    u.state = other;
+                    None
+                }
+            };
+            (prompt, installed)
+        };
+        if prompt {
             self.show_update = true;
         }
-        if !matches!(u.state, UpdateState::Installed(_)) {
-            return;
-        }
-        let UpdateState::Installed(exe) = std::mem::take(&mut u.state) else { return };
-        drop(u);
+        let Some(exe) = installed else { return };
         match std::process::Command::new(&exe).spawn() {
-            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Ok(_) => {
+                self.quitting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
             Err(_) => self.set_status(Status::Ok("Updated — restart the launcher to use the new version".into())),
         }
     }
@@ -410,6 +443,124 @@ impl App {
         }
         if install {
             self.install_update(ctx);
+        }
+    }
+
+    // ---------- tray ----------
+
+    fn show_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = true;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+    }
+
+    fn hide_window(&mut self, ctx: &egui::Context) {
+        self.window_visible = false;
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+    }
+
+    /// Forget the key (in memory and the remembered copy) and the decrypted
+    /// accounts; the master password is needed again.
+    fn lock(&mut self) {
+        if self.key.is_none() || !store::vault_file(&self.dir).exists() {
+            return;
+        }
+        store::forget_key();
+        self.key = None;
+        self.vault = VaultContents::default();
+        self.generation += 1;
+        self.form = None;
+        self.reunlock = None;
+        self.confirm_delete = None;
+        self.confirm_switch = None;
+        self.show_settings = false;
+        self.settings_ui = SettingsUi::default();
+        self.gate = Gate { remember: true, ..Default::default() };
+        self.screen = Some(Screen::Unlock);
+        self.sync_due = None;
+        self.set_status(Status::Ok("Vault locked".into()));
+    }
+
+    /// Log in from the tray. Shows the window when it needs the user
+    /// (locked vault, or a game that would have to be closed).
+    fn tray_login(&mut self, ctx: &egui::Context, id: Option<String>) {
+        let Some(id) = id.filter(|_| self.key.is_some()) else { return self.show_window(ctx) };
+        if matches!(self.status(), Status::Busy(_)) {
+            return;
+        }
+        self.start_login(ctx, &id, false);
+        if self.confirm_switch.is_some() {
+            self.show_window(ctx);
+        }
+    }
+
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        let Some(tray) = &self.tray else { return };
+        for cmd in tray.poll() {
+            match cmd {
+                tray::TrayCmd::Show => self.show_window(ctx),
+                tray::TrayCmd::ToggleWindow if self.window_visible => self.hide_window(ctx),
+                tray::TrayCmd::ToggleWindow => self.show_window(ctx),
+                tray::TrayCmd::Login(id) => self.tray_login(ctx, Some(id)),
+                tray::TrayCmd::PlayLast => {
+                    let last = self.vault.live().filter(|a| a.last_used.is_some()).max_by_key(|a| a.last_used).map(|a| a.id.clone());
+                    self.tray_login(ctx, last);
+                }
+                tray::TrayCmd::Refresh => {
+                    if self.key.is_some() && self.has_riot_key {
+                        self.refresh_ranks(ctx);
+                    }
+                }
+                tray::TrayCmd::Sync => self.start_sync(ctx),
+                tray::TrayCmd::Lock => self.lock(),
+                tray::TrayCmd::CheckUpdates => {
+                    self.show_window(ctx);
+                    self.check_update(ctx, true);
+                }
+                tray::TrayCmd::ToggleAutostart => self.set_autostart(!self.autostart),
+                tray::TrayCmd::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+    }
+
+    fn set_autostart(&mut self, on: bool) {
+        match tray::set_autostart(on) {
+            Ok(()) => self.autostart = on,
+            Err(e) => self.set_status(Status::Err(format!("{e:#}"))),
+        }
+    }
+
+    /// What the tray menu should show right now.
+    fn tray_state(&self) -> tray::MenuState {
+        let unlocked = self.key.is_some();
+        let label = |a: &VaultAccount| {
+            let name = match rank::split_riot_id(&a.riot_id) {
+                Some((n, t)) => format!("{n} #{t}"),
+                None => a.display_name().to_string(),
+            };
+            if a.region.is_empty() { name } else { format!("{name}  ·  {}", a.region) }
+        };
+        let mut quick = Vec::new();
+        let mut last = None;
+        if unlocked {
+            // Pinned first, then the most recently used, ten at most.
+            let mut accs: Vec<&VaultAccount> = self.vault.live().collect();
+            accs.sort_by_key(|a| (!a.pinned, std::cmp::Reverse(a.last_used), a.display_name().to_lowercase()));
+            quick = accs.iter().take(10).map(|a| (a.id.clone(), label(a))).collect();
+            last = self.vault.live().filter(|a| a.last_used.is_some()).max_by_key(|a| a.last_used).map(label);
+        }
+        tray::MenuState {
+            window_visible: self.window_visible,
+            unlocked,
+            quick,
+            last,
+            can_refresh: self.has_riot_key,
+            can_sync: self.settings.sync.enabled(),
+            autostart: self.autostart,
         }
     }
 
@@ -478,6 +629,11 @@ impl App {
 
     fn poll_sync(&mut self) {
         let Some((generation, res)) = self.sync.lock().unwrap().done.take() else { return };
+        if self.key.is_none() {
+            // Locked meanwhile: drop it; pending_push stays set, so it syncs after unlocking.
+            self.sync_view = SyncView::Idle;
+            return;
+        }
         match res {
             Ok(out) => {
                 let now = store::now();
@@ -973,6 +1129,30 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.poll_sync();
         self.poll_update(&ctx);
+        self.handle_tray(&ctx);
+        if self.hide_in > 0 {
+            self.hide_in -= 1;
+            if self.hide_in == 0 && !self.window_visible {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            } else {
+                ctx.request_repaint();
+            }
+        }
+        if self.tray.is_some() {
+            // X hides to the tray unless quitting for real.
+            if ctx.input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && !self.quitting {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.hide_window(&ctx);
+            }
+            let st = self.tray_state();
+            if let Some(t) = self.tray.as_mut() {
+                t.set_state(st);
+            }
+            if !self.window_visible {
+                // Keep handling tray clicks while hidden.
+                ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            }
+        }
         if let Some(due) = self.sync_due {
             let now = Instant::now();
             if due <= now {
@@ -1533,6 +1713,8 @@ impl App {
         let remembered = store::remembered_key().is_some();
         let dir = self.dir.clone();
         let has_riot_key = self.has_riot_key;
+        let has_tray = self.tray.is_some();
+        let mut autostart = self.autostart;
         let s = &mut self.settings;
         let su = &mut self.settings_ui;
         // Fill most of the app window instead of a small fixed box.
@@ -1563,6 +1745,15 @@ impl App {
                     changed |= ui
                         .checkbox(&mut s.check_updates, format!("Check for updates on start (you have v{})", update::current()))
                         .changed();
+                    if has_tray {
+                        changed |= ui
+                            .checkbox(&mut s.close_to_tray, "Close to tray (the X button keeps it running in the tray)")
+                            .changed();
+                        changed |= ui.checkbox(&mut s.start_minimized, "Start minimized to tray").changed();
+                        if ui.checkbox(&mut autostart, "Start with Windows (in the tray)").changed() {
+                            action = Some(SettingsAction::Autostart(autostart));
+                        }
+                    }
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -1718,6 +1909,10 @@ impl App {
         match action {
             SettingsAction::SyncNow => {
                 self.start_sync(ctx);
+                return;
+            }
+            SettingsAction::Autostart(on) => {
+                self.set_autostart(on);
                 return;
             }
             SettingsAction::Disconnect => {
@@ -2027,6 +2222,7 @@ enum SettingsAction {
     ExportBackup,
     ImportBackup,
     ImportWithPassword,
+    Autostart(bool),
 }
 
 // ---------- widgets & helpers ----------
@@ -2374,15 +2570,19 @@ fn window_icon() -> Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    // Started by "Start with Windows", or set to start minimized: go straight to the tray.
+    let start_hidden =
+        std::env::args().any(|a| a == tray::AUTOSTART_ARG) || Settings::load(&store::data_dir()).start_minimized;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Account Launcher")
             .with_inner_size([660.0, 640.0])
             .with_min_inner_size([460.0, 420.0])
-            .with_icon(window_icon()),
+            .with_icon(window_icon())
+            .with_visible(!start_hidden),
         ..Default::default()
     };
-    eframe::run_native("Account Launcher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
+    eframe::run_native("Account Launcher", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))))
 }
 
 #[cfg(test)]
