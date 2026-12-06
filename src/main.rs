@@ -1463,14 +1463,15 @@ fn rank_title(s: &RankStats) -> String {
     }
 }
 
-/// The MMR estimate worth showing: from at least 3 ranked players.
+/// The MMR estimate worth showing: from a Solo/Duo game (older versions also
+/// stored Flex ones) with at least 3 ranked players.
 fn mmr_of(s: &RankStats) -> Option<&vault::MmrEstimate> {
-    s.mmr.as_ref().filter(|m| m.players >= 3)
+    s.mmr.as_ref().filter(|m| m.players >= 3 && m.queue == 420)
 }
 
-/// The account's own rank in the queue the estimate's game was played in.
-fn own_rank<'a>(s: &'a RankStats, m: &vault::MmrEstimate) -> Option<&'a vault::Rank> {
-    if m.queue == 440 { s.flex.as_ref() } else { s.solo.as_ref() }
+/// The account's own Solo/Duo rank, which the estimate is compared with.
+fn own_rank<'a>(s: &'a RankStats, _: &vault::MmrEstimate) -> Option<&'a vault::Rank> {
+    s.solo.as_ref()
 }
 
 /// "Emerald II" and its tier color
@@ -1505,7 +1506,7 @@ fn trend_arrow(ui: &mut egui::Ui, up: bool) -> egui::Response {
 }
 
 fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
-    let queue = if m.queue == 440 { "Flex" } else { "Solo/Duo" };
+    let queue = "Solo/Duo";
     let result = if m.win { "won" } else { "lost" };
     let mut t = format!(
         "Estimated MMR: {}\nAverage rank of the {} ranked players in your last {queue} game ({result}, {}).",
@@ -1957,7 +1958,7 @@ impl App {
                         .checkbox(&mut s.show_mmr, "Estimate MMR from the last ranked game")
                         .on_hover_text(
                             "On refresh, averages the current ranks of the other players in each account's last \
-                             Solo/Duo or Flex game (like op.gg or DPM.LOL). Needs the key; about 11 extra requests \
+                             Solo/Duo game, never Flex (like op.gg or DPM.LOL). Needs the key; about 11 extra requests \
                              per account after a new game, so refreshing many accounts can take a minute or two.",
                         )
                         .changed();

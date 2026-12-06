@@ -118,9 +118,9 @@ Binary: `target\release\lol-login.exe`
 ### Estimated MMR
 
 With a Riot API key, each refresh also estimates the account's MMR from its last ranked game
-(Solo/Duo or Flex), the way op.gg and DPM.LOL do: the average current rank of the other players
+(Solo/Duo only, never Flex), the way op.gg and DPM.LOL do: the average current Solo/Duo rank of the other players
 in that game, shown as e.g. `MMR ≈ Emerald I`, with the rank colored by tier like the account's own. A green up arrow means the lobby was clearly
-above the account's rank, a red down arrow below; hover for details (lobby rank with LP, win/loss, how far from your
+above the account's Solo/Duo rank, a red down arrow below; hover for details (lobby rank with LP, win/loss, how far from your
 rank). Riot doesn't publish MMR, so this is only a guess, based on the players' ranks now (not at
 game time). Unranked players are left out, and at least 3 ranked players are needed.
 

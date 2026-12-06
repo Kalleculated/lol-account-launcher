@@ -270,24 +270,23 @@ impl Api {
         Ok(v)
     }
 
-    /// Estimated MMR from the account's last ranked game. When no newer game
+    /// Estimated MMR from the account's last Solo/Duo game (never Flex). When no newer game
     /// was played than the one `prev` came from, `prev` is kept (one request).
     pub fn mmr(&self, region: &str, puuid: &str, prev: Option<&MmrEstimate>) -> Result<Option<MmrEstimate>> {
         let platform = platform(region).context("set the account's region first")?;
         let base = format!("https://{}.api.riotgames.com/lol/match/v5/matches", match_host(region));
-        let ids = self.get(&format!("{base}/by-puuid/{puuid}/ids?type=ranked&start=0&count=1"), "match history")?;
+        let ids = self.get(&format!("{base}/by-puuid/{puuid}/ids?queue=420&start=0&count=1"), "match history")?;
         let Some(id) = ids.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) else {
-            return Ok(prev.cloned());
+            return Ok(prev.filter(|p| p.queue == 420).cloned());
         };
-        if let Some(p) = prev.filter(|p| p.match_id == id) {
+        if let Some(p) = prev.filter(|p| p.match_id == id && p.queue == 420) {
             return Ok(Some(p.clone()));
         }
-        let game = self.get(&format!("{base}/{id}"), "last ranked game")?;
-        let queue = game["info"]["queueId"].as_u64().unwrap_or(0) as u32;
+        let game = self.get(&format!("{base}/{id}"), "last Solo/Duo game")?;
         let mut scores = Vec::new();
         for other in lobby(&game, puuid) {
             match self.entries_of(platform, other) {
-                Ok(entries) => scores.extend(lobby_score(&entries, queue)),
+                Ok(entries) => scores.extend(lobby_score(&entries)),
                 Err(e) if e.to_string().ends_with("not found") => {}
                 Err(e) => return Err(e),
             }
@@ -334,15 +333,14 @@ fn lobby<'a>(game: &'a Value, me: &str) -> Vec<&'a str> {
         .unwrap_or_default()
 }
 
-/// A player's rank as a score, preferring the queue the game was played in.
-fn lobby_score(entries: &Value, queue: u32) -> Option<i32> {
-    let (first, second) = if queue == 440 { ("RANKED_FLEX_SR", "RANKED_SOLO_5x5") } else { ("RANKED_SOLO_5x5", "RANKED_FLEX_SR") };
-    let find = |q: &str| {
-        entries.as_array()?.iter().find(|e| e["queueType"] == q).and_then(|e| {
-            rank_from(e["tier"].as_str(), e["rank"].as_str(), &e["leaguePoints"], &e["wins"], &e["losses"])
-        })
-    };
-    find(first).or_else(|| find(second)).map(|r| score(&r))
+/// A player's Solo/Duo rank as a score (None when unranked in Solo/Duo).
+fn lobby_score(entries: &Value) -> Option<i32> {
+    entries
+        .as_array()?
+        .iter()
+        .find(|e| e["queueType"] == "RANKED_SOLO_5x5")
+        .and_then(|e| rank_from(e["tier"].as_str(), e["rank"].as_str(), &e["leaguePoints"], &e["wins"], &e["losses"]))
+        .map(|r| score(&r))
 }
 
 fn estimate(id: &str, game: &Value, me: &str, scores: &[i32]) -> MmrEstimate {
@@ -495,22 +493,21 @@ mod tests {
     #[test]
     fn lobby_estimate() {
         let player = |p: &str, win: bool| json!({"puuid": p, "win": win});
-        let game = json!({"info": {"queueId": 440, "gameEndTimestamp": 1_700_000_000_000u64, "participants": [
+        let game = json!({"info": {"queueId": 420, "gameEndTimestamp": 1_700_000_000_000u64, "participants": [
             player("me", true), player("a", true), player("BOT", false), player("b", false),
         ]}});
         assert_eq!(lobby(&game, "me"), vec!["a", "b"]);
-        // Flex game: flex rank counts first, solo when there is no flex rank.
+        // Only the Solo/Duo rank counts; Flex-only players are left out.
         let a = json!([
             {"queueType": "RANKED_SOLO_5x5", "tier": "GOLD", "rank": "I", "leaguePoints": 0},
             {"queueType": "RANKED_FLEX_SR", "tier": "SILVER", "rank": "I", "leaguePoints": 50},
         ]);
-        let b = json!([{"queueType": "RANKED_SOLO_5x5", "tier": "PLATINUM", "rank": "IV", "leaguePoints": 10}]);
-        assert_eq!(lobby_score(&a, 440), Some(1150));
-        assert_eq!(lobby_score(&a, 420), Some(1500));
-        assert_eq!(lobby_score(&b, 440), Some(1610));
-        assert_eq!(lobby_score(&json!([]), 420), None);
+        let flex_only = json!([{"queueType": "RANKED_FLEX_SR", "tier": "PLATINUM", "rank": "IV", "leaguePoints": 10}]);
+        assert_eq!(lobby_score(&a), Some(1500));
+        assert_eq!(lobby_score(&flex_only), None);
+        assert_eq!(lobby_score(&json!([])), None);
         let e = estimate("EUW1_1", &game, "me", &[1150, 1610]);
-        assert_eq!((e.queue, e.played_at, e.score, e.players, e.win), (440, 1_700_000_000, 1380, 2, true));
+        assert_eq!((e.queue, e.played_at, e.score, e.players, e.win), (420, 1_700_000_000, 1380, 2, true));
         assert_eq!(estimate("x", &game, "me", &[]).players, 0);
     }
 }
