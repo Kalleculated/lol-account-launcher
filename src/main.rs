@@ -20,17 +20,20 @@ use store::Settings;
 use sync::{GitHubRemote, Remote, SyncError, SyncOutcome};
 use vault::{RankStats, VaultAccount, VaultContents, VaultKey};
 
-// Palette
-const BG: Color32 = Color32::from_rgb(9, 14, 24);
-const PANEL: Color32 = Color32::from_rgb(14, 22, 36);
-const CARD: Color32 = Color32::from_rgb(20, 30, 48);
-const CARD_HOVER: Color32 = Color32::from_rgb(26, 39, 61);
-const BORDER: Color32 = Color32::from_rgb(40, 56, 82);
+// Palette (dark navy-black, lavender accent)
+const BG: Color32 = Color32::from_rgb(11, 12, 18);
+const PANEL: Color32 = Color32::from_rgb(14, 15, 23);
+const CARD: Color32 = Color32::from_rgb(18, 20, 30);
+const CARD_HOVER: Color32 = Color32::from_rgb(28, 30, 45);
+const BORDER: Color32 = Color32::from_rgb(33, 36, 52);
+const ACCENT: Color32 = Color32::from_rgb(139, 140, 248);
+const ACCENT_HOVER: Color32 = Color32::from_rgb(160, 161, 252);
+const ON_ACCENT: Color32 = Color32::from_rgb(14, 14, 26);
 const GOLD: Color32 = Color32::from_rgb(214, 178, 106);
-const TEAL: Color32 = Color32::from_rgb(38, 196, 180);
-const TEXT: Color32 = Color32::from_rgb(226, 230, 238);
-const MUTED: Color32 = Color32::from_rgb(130, 142, 162);
-const DANGER: Color32 = Color32::from_rgb(222, 88, 88);
+const TEAL: Color32 = Color32::from_rgb(74, 200, 150);
+const TEXT: Color32 = Color32::from_rgb(234, 236, 244);
+const MUTED: Color32 = Color32::from_rgb(124, 130, 156);
+const DANGER: Color32 = Color32::from_rgb(232, 96, 106);
 
 const REGIONS: &[&str] = &["EUW", "EUNE", "NA", "KR", "BR", "LAN", "LAS", "OCE", "TR", "RU", "JP", "SEA", "TW", "VN", "ME"];
 const MIN_MASTER_LEN: usize = 8;
@@ -732,7 +735,7 @@ impl App {
                         Screen::Connect => ("Connect to GitHub", TOKEN_HELP),
                         Screen::Unlock => ("Unlock", "Enter your master password."),
                     };
-                    ui.label(RichText::new(title).size(18.0).color(GOLD).strong());
+                    ui.label(RichText::new(title).size(18.0).color(TEXT).strong());
                     ui.label(RichText::new(intro).color(MUTED).size(12.0));
                     ui.add_space(8.0);
 
@@ -832,26 +835,24 @@ impl eframe::App for App {
 
         // Header
         egui::Panel::top("header")
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(20, 16)))
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 14)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("ACCOUNT LAUNCHER").font(FontId::proportional(22.0)).color(GOLD).strong());
-                        ui.label(RichText::new("League of Legends").color(MUTED).size(12.0));
-                    });
+                    ui.label(RichText::new("Account Launcher").font(FontId::proportional(18.0)).color(TEXT).strong());
                     if unlocked {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(icon_button("⚙")).on_hover_text("Settings").clicked() {
+                            if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
                                 self.show_settings = !self.show_settings;
                             }
                             if self.has_riot_key {
                                 if refreshing {
-                                    ui.add_sized([32.0, 32.0], egui::Spinner::new().size(16.0).color(GOLD));
-                                } else if ui.add(icon_button("🔄")).on_hover_text("Refresh ranks").clicked() {
+                                    ui.add_sized([30.0, 30.0], egui::Spinner::new().size(14.0).color(ACCENT));
+                                } else if glyph_button(ui, Glyph::Refresh, "Refresh ranks").clicked() {
                                     self.refresh_ranks(&ctx);
                                 }
                             }
-                            if ui.add(primary_button("+  Add account")).clicked() {
+                            ui.add_space(4.0);
+                            if accent_button(ui, Glyph::Plus, "Add account", true).clicked() {
                                 self.form = Some(Form { region: "EUW".into(), ..Default::default() });
                             }
                         });
@@ -861,28 +862,26 @@ impl eframe::App for App {
 
         // Status bar
         egui::Panel::bottom("status")
-            .frame(egui::Frame::new().fill(PANEL).inner_margin(Margin::symmetric(20, 8)))
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 8)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let (dot, text) = match &status {
+                    let (color, text) = match &status {
                         Status::Idle => (MUTED, "Ready".to_string()),
-                        Status::Busy(s) => (GOLD, s.clone()),
+                        Status::Busy(s) => (TEXT, s.clone()),
                         Status::Ok(s) => (TEAL, s.clone()),
                         Status::Err(s) => (DANGER, s.clone()),
                     };
                     if busy {
-                        ui.add(egui::Spinner::new().size(12.0).color(GOLD));
-                    } else {
-                        ui.label(RichText::new("●").color(dot));
+                        ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
                     }
-                    ui.label(RichText::new(text).color(TEXT).size(12.5));
+                    ui.label(RichText::new(text).color(color).size(12.0));
                     if unlocked {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new(format!("{} accounts", self.vault.live_count())).color(MUTED).size(12.0));
                             if self.settings.sync.enabled() {
                                 ui.label(RichText::new("·").color(MUTED));
                                 let (text, color, tip) = match &self.sync_view {
-                                    SyncView::Running => ("Syncing…".to_string(), GOLD, String::new()),
+                                    SyncView::Running => ("Syncing…".to_string(), ACCENT, String::new()),
                                     SyncView::Err(e) => ("Sync error".to_string(), DANGER, e.clone()),
                                     SyncView::Idle => match self.settings.sync.last_sync {
                                         _ if self.settings.sync.pending_push => ("Not synced yet".into(), MUTED, String::new()),
@@ -915,7 +914,7 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 let search = ui.add(
                     egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("🔍  Search name, user, Riot ID, region, rank…   (Ctrl+F)")
+                        .hint_text("Search accounts…")
                         .desired_width(f32::INFINITY)
                         .margin(Margin::symmetric(12, 8)),
                 );
@@ -948,12 +947,28 @@ impl eframe::App for App {
                     return;
                 }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for acc in accounts {
-                        let a = account_card(ui, acc, busy, &mut self.icons);
-                        if !matches!(a, CardAction::None) {
-                            card_action = Some((acc.id.clone(), a));
+                    let (pinned, rest): (Vec<_>, Vec<_>) = accounts.into_iter().partition(|a| a.pinned);
+                    for (title, list) in [("PINNED", pinned), ("ACCOUNTS", rest)] {
+                        if list.is_empty() {
+                            continue;
                         }
-                        ui.add_space(10.0);
+                        section_label(ui, title, list.len());
+                        egui::Frame::new()
+                            .fill(PANEL)
+                            .stroke(Stroke::new(1.0, BORDER))
+                            .corner_radius(CornerRadius::same(12))
+                            .inner_margin(Margin::same(6))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                for acc in list {
+                                    let a = account_card(ui, acc, busy, self.settings.launch_league, &mut self.icons);
+                                    if !matches!(a, CardAction::None) {
+                                        card_action = Some((acc.id.clone(), a));
+                                    }
+                                }
+                            });
+                        ui.add_space(16.0);
                     }
                 });
             });
@@ -1075,90 +1090,83 @@ fn tier_color(s: &RankStats) -> Color32 {
     }
 }
 
-fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, icons: &mut icons::Icons) -> CardAction {
+fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, launch_league: bool, icons: &mut icons::Icons) -> CardAction {
     let mut action = CardAction::None;
     let id = ui.make_persistent_id(&acc.id);
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
 
     let resp = egui::Frame::new()
-        .fill(if hovered { CARD_HOVER } else { CARD })
-        .stroke(Stroke::new(1.0, if hovered { GOLD.gamma_multiply(0.6) } else { BORDER }))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(16, 12))
+        .fill(if hovered { CARD_HOVER } else { Color32::TRANSPARENT })
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 // Avatar: equipped summoner icon (letter while loading/unknown), level below.
                 let name = acc.display_name();
                 let ctx = ui.ctx().clone();
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(48.0), egui::Sense::hover());
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.0), egui::Sense::hover());
                 let profile = acc.stats.as_ref().map(|s| s.profile_icon).filter(|&i| i > 0);
                 match profile.and_then(|i| icons.get(&ctx, icons::Icon::Profile(i)).cloned()) {
                     Some(tex) => {
                         egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex))
-                            .corner_radius(24)
+                            .corner_radius(22)
                             .paint_at(ui, rect);
                     }
                     None => {
-                        ui.painter().circle_filled(rect.center(), 24.0, avatar_color(name));
+                        ui.painter().circle_filled(rect.center(), 22.0, avatar_color(name));
                         let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
-                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, FontId::proportional(20.0), Color32::WHITE);
+                        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, FontId::proportional(18.0), Color32::WHITE);
                     }
                 }
-                ui.painter().circle_stroke(rect.center(), 24.0, Stroke::new(1.5, GOLD.gamma_multiply(0.7)));
                 if let Some(level) = acc.stats.as_ref().map(|s| s.level).filter(|&l| l > 0) {
-                    let galley = ui.painter().layout_no_wrap(level.to_string(), FontId::proportional(10.0), TEXT);
+                    let galley = ui.painter().layout_no_wrap(level.to_string(), FontId::proportional(9.5), TEXT);
                     let pill = egui::Rect::from_center_size(
                         egui::pos2(rect.center().x, rect.bottom() - 1.0),
                         galley.size() + Vec2::new(10.0, 2.0),
                     );
-                    ui.painter().rect(pill, CornerRadius::same(7), BG, Stroke::new(1.0, GOLD.gamma_multiply(0.7)), egui::StrokeKind::Inside);
+                    ui.painter().rect(pill, CornerRadius::same(7), BG, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
                     ui.painter().galley(pill.center() - galley.size() / 2.0, galley, TEXT);
                 }
-                ui.add_space(10.0);
+                ui.add_space(8.0);
 
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let riot = (!acc.riot_id.is_empty()).then(|| rank::split_riot_id(&acc.riot_id)).flatten();
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(riot.map_or(name, |(n, _)| n)).size(16.0).color(TEXT).strong());
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.label(RichText::new(riot.map_or(name, |(n, _)| n)).size(15.0).color(TEXT).strong());
+                        if let Some((_, tag)) = riot {
+                            ui.label(RichText::new(format!("#{tag}")).color(MUTED).size(13.0));
+                        }
                         // Pin: always visible when pinned, otherwise on hover.
                         if acc.pinned || hovered {
-                            let (icon, color, tip) =
-                                if acc.pinned { ("★", GOLD, "Unpin") } else { ("☆", MUTED, "Pin to top") };
-                            let star = egui::Button::new(RichText::new(icon).size(15.0).color(color)).frame(false);
-                            if ui.add(star).on_hover_text(tip).clicked() {
+                            let tip = if acc.pinned { "Unpin" } else { "Pin to top" };
+                            let (r, resp) = ui.allocate_exact_size(Vec2::splat(18.0), egui::Sense::click());
+                            let color = if acc.pinned { ACCENT } else if resp.hovered() { TEXT } else { MUTED };
+                            paint_glyph(ui.painter(), r.center(), 6.5, Glyph::Star(acc.pinned), color);
+                            if resp.on_hover_text(tip).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
                                 action = CardAction::Pin;
                             }
                         }
                     });
 
-                    // "#TAG · EUW · [crest] Emerald III  54 LP · 10W 8L · 56% WR"
+                    // "EUW · [crest] Emerald III  54 LP · 10W 8L · 56% WR"
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
-                        let dot = |ui: &mut egui::Ui| ui.label(RichText::new("·").color(MUTED).size(12.5));
-                        let mut first = true;
-                        let mut sep = |ui: &mut egui::Ui| {
-                            if !std::mem::take(&mut first) {
-                                dot(ui);
-                            }
-                        };
-                        if let Some((_, tag)) = riot {
-                            sep(ui);
-                            ui.label(RichText::new(format!("#{tag}")).color(MUTED).size(12.5));
-                        }
                         if !acc.region.is_empty() {
-                            sep(ui);
-                            ui.label(RichText::new(&acc.region).color(MUTED).size(12.5));
+                            ui.label(RichText::new(&acc.region).color(MUTED).size(12.0));
                         }
                         if let Some(s) = &acc.stats {
-                            sep(ui);
+                            if !acc.region.is_empty() {
+                                ui.label(RichText::new("·").color(MUTED).size(12.0));
+                            }
                             let shown = s.solo.as_ref().or(s.flex.as_ref());
                             let tier = shown.map(|r| r.tier.as_str()).unwrap_or("");
                             if let Some(tex) = icons.get(&ctx, icons::crest(tier)).cloned() {
                                 ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(16.0)));
                             }
-                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.5).strong())
+                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).strong())
                                 .on_hover_text(rank_tooltip(s));
                             let details = rank_details(s);
                             if !details.is_empty() {
@@ -1174,14 +1182,19 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, icons: &mut i
                         sub.push_str(&acc.note);
                     }
                     if let Some(t) = acc.last_used {
-                        sub.push_str(&format!("  ·  used {}", ago(t)));
+                        sub.push_str(&format!("  ·  {}", ago(t)));
                     }
-                    ui.label(RichText::new(sub).color(MUTED.gamma_multiply(0.85)).size(11.5));
+                    ui.label(RichText::new(sub).color(MUTED.gamma_multiply(0.8)).size(11.0));
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    egui::containers::menu::MenuButton::from_button(icon_button("⋯")).ui(ui, |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let (menu, _) = egui::containers::menu::MenuButton::from_button(glyph_button_base()).ui(ui, |ui| {
                         ui.set_min_width(160.0);
+                        if ui.button("Edit…").clicked() {
+                            action = CardAction::Edit;
+                        }
+                        ui.separator();
                         if ui.button("Copy username").clicked() {
                             action = CardAction::Copy(CopyWhat::Username);
                         }
@@ -1196,11 +1209,14 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, icons: &mut i
                             action = CardAction::Delete;
                         }
                     });
-                    if ui.add(icon_button("✏")).on_hover_text("Edit").clicked() {
-                        action = CardAction::Edit;
-                    }
-                    ui.add_space(4.0);
-                    if ui.add_enabled(!busy, primary_button("▶  Login")).clicked() {
+                    paint_glyph_button(ui, &menu, Glyph::Dots);
+                    menu.on_hover_text("More");
+                    let (label, tip) = if launch_league {
+                        ("Play", "Log in and start League")
+                    } else {
+                        ("Login", "Log in to the Riot Client")
+                    };
+                    if tinted_button(ui, Glyph::Play, label, !busy, hovered).on_hover_text(tip).clicked() {
                         action = CardAction::Login;
                     }
                 });
@@ -1208,7 +1224,7 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, icons: &mut i
         })
         .response;
 
-    // Hover only — no click sense on the card, so it can't swallow button clicks.
+    // Hover only — no click sense on the row, so it can't swallow button clicks.
     let now_hovered = ui.rect_contains_pointer(resp.rect);
     ui.ctx().data_mut(|d| d.insert_temp(id, now_hovered));
     action
@@ -1238,7 +1254,8 @@ impl App {
                 ui.horizontal(|ui| {
                     let w = ui.available_width() - 40.0;
                     ui.add_sized([w, 30.0], text_input(&mut form.password).password(!form.show_password));
-                    if ui.add(icon_button(if form.show_password { "🙈" } else { "👁" })).clicked() {
+                    let tip = if form.show_password { "Hide password" } else { "Show password" };
+                    if glyph_button(ui, if form.show_password { Glyph::EyeOff } else { Glyph::Eye }, tip).clicked() {
                         form.show_password = !form.show_password;
                     }
                 });
@@ -1323,7 +1340,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Cloud sync (GitHub)").color(GOLD).strong());
+                    ui.label(RichText::new("Cloud sync (GitHub)").color(TEXT).strong());
                     if sync_on {
                         let when = last_sync.map(ago).unwrap_or_else(|| "never".into());
                         ui.label(RichText::new(format!("Synced with {repo} — last sync {when}")).color(TEXT).size(12.0));
@@ -1356,7 +1373,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Master password").color(GOLD).strong());
+                    ui.label(RichText::new("Master password").color(TEXT).strong());
                     field_label(ui, "Current");
                     ui.add(text_input(&mut su.old_pw).password(true));
                     field_label(ui, "New");
@@ -1374,7 +1391,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Riot API key (rank refresh)").color(GOLD).strong());
+                    ui.label(RichText::new("Riot API key (rank refresh)").color(TEXT).strong());
                     ui.label(
                         RichText::new(
                             "Optional. Without a key, rank and level update whenever you log in with \
@@ -1403,7 +1420,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Backup").color(GOLD).strong());
+                    ui.label(RichText::new("Backup").color(TEXT).strong());
                     ui.label(
                         RichText::new(
                             "Export writes an encrypted copy of the vault (same master password). \
@@ -1810,9 +1827,9 @@ fn date_string(secs: u64) -> String {
 }
 
 fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(BG).strong())
-        .fill(GOLD)
-        .corner_radius(CornerRadius::same(6))
+    egui::Button::new(RichText::new(text.to_string()).color(ON_ACCENT).strong())
+        .fill(ACCENT)
+        .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(96.0, 32.0))
 }
 
@@ -1820,7 +1837,7 @@ fn secondary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(TEXT))
         .fill(CARD)
         .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(6))
+        .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(90.0, 32.0))
 }
 
@@ -1829,21 +1846,15 @@ fn secondary_button(text: &str) -> egui::Button<'static> {
 fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(16.0).color(GOLD).strong());
+        ui.label(RichText::new(title).size(16.0).color(TEXT).strong());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), egui::Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), egui::Sense::click());
             let hovered = resp.hovered();
             if hovered {
-                ui.painter().rect_filled(rect, egui::CornerRadius::same(6), DANGER);
+                ui.painter().rect_filled(rect, CornerRadius::same(6), DANGER);
                 ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
             }
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "✕",
-                egui::FontId::proportional(16.0),
-                if hovered { Color32::WHITE } else { MUTED },
-            );
+            paint_glyph(ui.painter(), rect.center(), 5.0, Glyph::Close, if hovered { Color32::WHITE } else { MUTED });
             clicked = resp.on_hover_text("Close").clicked();
         });
     });
@@ -1851,12 +1862,166 @@ fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
     clicked
 }
 
-fn icon_button(icon: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(icon.to_string()).size(15.0).color(TEXT))
-        .fill(Color32::TRANSPARENT)
-        .stroke(Stroke::new(1.0, BORDER))
-        .corner_radius(CornerRadius::same(6))
-        .min_size(Vec2::splat(32.0))
+/// Small grey caps header above a group of rows, e.g. "ACCOUNTS 4".
+fn section_label(ui: &mut egui::Ui, title: &str, count: usize) {
+    ui.horizontal(|ui| {
+        ui.add_space(4.0);
+        ui.label(RichText::new(title).size(11.0).color(MUTED).strong().extra_letter_spacing(1.0));
+        ui.label(RichText::new(count.to_string()).size(11.0).color(MUTED.gamma_multiply(0.6)));
+    });
+    ui.add_space(2.0);
+}
+
+/// Line icons drawn with the painter, so they look the same everywhere and
+/// don't depend on emoji fonts.
+#[derive(Clone, Copy)]
+enum Glyph {
+    Play,
+    Plus,
+    Gear,
+    Refresh,
+    Dots,
+    Close,
+    Eye,
+    EyeOff,
+    Star(bool),
+}
+
+/// Paints `g` centred on `c`; `r` is roughly half the icon's size.
+fn paint_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, g: Glyph, col: Color32) {
+    use std::f32::consts::{PI, TAU};
+    use egui::{Shape, pos2, vec2};
+    let st = Stroke::new(1.6, col);
+    let at = |a: f32, d: f32| c + vec2(a.cos(), a.sin()) * d;
+    match g {
+        Glyph::Play => {
+            let pts = vec![c + vec2(-0.55 * r, -0.75 * r), c + vec2(0.8 * r, 0.0), c + vec2(-0.55 * r, 0.75 * r)];
+            p.add(Shape::convex_polygon(pts, col, Stroke::new(1.0, col)));
+        }
+        Glyph::Plus => {
+            p.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], st);
+            p.line_segment([c - vec2(0.0, r), c + vec2(0.0, r)], st);
+        }
+        Glyph::Close => {
+            p.line_segment([c - vec2(r, r), c + vec2(r, r)], st);
+            p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], st);
+        }
+        Glyph::Dots => {
+            for dx in [-0.75, 0.0, 0.75] {
+                p.circle_filled(c + vec2(dx * r, 0.0), 1.6, col);
+            }
+        }
+        Glyph::Gear => {
+            p.circle_stroke(c, 0.58 * r, st);
+            p.circle_stroke(c, 0.22 * r, st);
+            for i in 0..8 {
+                let a = i as f32 * TAU / 8.0;
+                p.line_segment([at(a, 0.58 * r), at(a, 0.95 * r)], Stroke::new(2.4, col));
+            }
+        }
+        Glyph::Refresh => {
+            // 300° arc with an arrowhead at its end.
+            let (start, sweep) = (-PI / 3.0, 5.0 * PI / 3.0);
+            let rad = 0.75 * r;
+            let pts: Vec<_> = (0..=24).map(|i| at(start + sweep * i as f32 / 24.0, rad)).collect();
+            p.add(Shape::line(pts, st));
+            let end = start + sweep;
+            let tip = at(end, rad);
+            let tangent = vec2(-end.sin(), end.cos());
+            let normal = vec2(end.cos(), end.sin());
+            let head = 0.45 * r;
+            p.add(Shape::convex_polygon(
+                vec![tip + tangent * head, tip - normal * head * 0.8, tip + normal * head * 0.8],
+                col,
+                Stroke::NONE,
+            ));
+        }
+        Glyph::Eye | Glyph::EyeOff => {
+            let n = 16;
+            let curve = |sign: f32| -> Vec<egui::Pos2> {
+                (0..=n)
+                    .map(|i| {
+                        let t = i as f32 / n as f32 * 2.0 - 1.0;
+                        pos2(c.x + t * r, c.y + sign * 0.6 * r * (1.0 - t * t))
+                    })
+                    .collect()
+            };
+            let mut outline = curve(-1.0);
+            outline.extend(curve(1.0).into_iter().rev());
+            p.add(Shape::closed_line(outline, st));
+            p.circle_filled(c, 0.28 * r, col);
+            if matches!(g, Glyph::EyeOff) {
+                p.line_segment([c + vec2(-r, r * 0.85), c + vec2(r, -r * 0.85)], st);
+            }
+        }
+        Glyph::Star(filled) => {
+            let pts: Vec<_> = (0..10)
+                .map(|i| at(-PI / 2.0 + i as f32 * PI / 5.0, if i % 2 == 0 { r } else { 0.42 * r }))
+                .collect();
+            if filled {
+                // Non-convex: inner pentagon plus five tip triangles.
+                let inner: Vec<_> = (0..5).map(|i| pts[2 * i + 1]).collect();
+                p.add(Shape::convex_polygon(inner, col, Stroke::NONE));
+                for i in 0..5 {
+                    let tri = vec![pts[(2 * i + 9) % 10], pts[2 * i], pts[2 * i + 1]];
+                    p.add(Shape::convex_polygon(tri, col, Stroke::NONE));
+                }
+            }
+            p.add(Shape::closed_line(pts, Stroke::new(1.2, col)));
+        }
+    }
+}
+
+/// An empty frameless square button; draw on it with `paint_glyph_button`.
+fn glyph_button_base() -> egui::Button<'static> {
+    egui::Button::new("").frame(false).min_size(Vec2::splat(30.0))
+}
+
+fn paint_glyph_button(ui: &egui::Ui, resp: &egui::Response, g: Glyph) {
+    let lit = resp.hovered() || resp.has_focus();
+    if lit {
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(8), CARD_HOVER);
+    }
+    paint_glyph(ui.painter(), resp.rect.center(), 7.0, g, if lit { TEXT } else { MUTED });
+}
+
+fn glyph_button(ui: &mut egui::Ui, g: Glyph, tip: &str) -> egui::Response {
+    let resp = ui.add(glyph_button_base());
+    paint_glyph_button(ui, &resp, g);
+    resp.on_hover_text(tip)
+}
+
+/// Filled accent button with a leading line icon ("▶ Play", "+ Add account").
+fn accent_button(ui: &mut egui::Ui, g: Glyph, text: &str, enabled: bool) -> egui::Response {
+    tinted_button(ui, g, text, enabled, true)
+}
+
+/// Like `accent_button`; with `strong == false` it is a quiet grey button that
+/// only turns accent on hover.
+fn tinted_button(ui: &mut egui::Ui, g: Glyph, text: &str, enabled: bool, strong: bool) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), ON_ACCENT);
+    let icon_w = 12.0;
+    let gap = 7.0;
+    let size = Vec2::new((galley.size().x + icon_w + gap + 28.0).max(84.0), 32.0);
+    let (rect, resp) = ui.allocate_exact_size(size, if enabled { egui::Sense::click() } else { egui::Sense::hover() });
+    let hot = enabled && resp.hovered();
+    let (fill, fg) = match (enabled, strong || hot) {
+        (false, _) if strong => (ACCENT.gamma_multiply(0.35), ON_ACCENT.gamma_multiply(0.7)),
+        (false, _) => (CARD_HOVER.gamma_multiply(0.6), MUTED.gamma_multiply(0.6)),
+        (true, true) => (if hot { ACCENT_HOVER } else { ACCENT }, ON_ACCENT),
+        (true, false) => (CARD_HOVER, TEXT),
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), fg);
+    let content_w = icon_w + gap + galley.size().x;
+    let left = rect.center().x - content_w / 2.0;
+    paint_glyph(ui.painter(), egui::pos2(left + icon_w / 2.0, rect.center().y), 5.0, g, fg);
+    let text_pos = egui::pos2(left + icon_w + gap, rect.center().y - galley.size().y / 2.0);
+    ui.painter().galley(text_pos, galley, fg);
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    resp
 }
 
 fn text_input(s: &mut String) -> egui::TextEdit<'_> {
@@ -1897,19 +2062,23 @@ fn apply_theme(ctx: &egui::Context) {
     v.window_fill = PANEL;
     v.window_stroke = Stroke::new(1.0, BORDER);
     v.window_corner_radius = CornerRadius::same(12);
-    v.extreme_bg_color = Color32::from_rgb(11, 18, 30);
-    v.selection.bg_fill = GOLD.gamma_multiply(0.35);
-    v.selection.stroke = Stroke::new(1.0, GOLD);
-    v.hyperlink_color = TEAL;
+    v.extreme_bg_color = Color32::from_rgb(9, 10, 15);
+    v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
+    v.selection.stroke = Stroke::new(1.0, ACCENT);
+    v.hyperlink_color = ACCENT;
     for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
-        w.corner_radius = CornerRadius::same(6);
+        w.corner_radius = CornerRadius::same(8);
     }
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.inactive.bg_fill = CARD;
     v.widgets.inactive.weak_bg_fill = CARD;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, GOLD.gamma_multiply(0.7));
-    v.widgets.active.bg_stroke = Stroke::new(1.0, GOLD);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
+    v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
+    v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
+    v.widgets.hovered.weak_bg_fill = CARD_HOVER;
+    v.widgets.hovered.bg_fill = CARD_HOVER;
+    v.faint_bg_color = CARD;
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
         s.spacing.button_padding = Vec2::new(12.0, 6.0);
@@ -1962,4 +2131,46 @@ mod tests {
         assert_eq!(win_loss(&r), "10W 8L · 56% WR");
         assert_eq!(a.display_name(), "Kalle#EUW");
     }
+}
+
+/// Writes a demo vault (password "demo-password") with fake accounts to
+/// $LOLVAULT_DATA_DIR, for previewing the UI without real data:
+/// `LOLVAULT_DATA_DIR=… cargo test write_demo_vault -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn write_demo_vault() {
+    let dir = PathBuf::from(std::env::var("LOLVAULT_DATA_DIR").expect("set LOLVAULT_DATA_DIR"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = store::now();
+    let rank = |tier: &str, division: &str, lp, wins, losses| {
+        Some(vault::Rank { tier: tier.into(), division: division.into(), lp, wins, losses })
+    };
+    let demo = [
+        ("Nightfall#EUW", "nightfall01", "EUW", "Main", 4568, 312, rank("EMERALD", "II", 54, 120, 101), true, 2),
+        ("Paper Tiger#4417", "papertiger", "EUW", "", 5212, 87, rank("GOLD", "I", 12, 34, 30), true, 30),
+        ("Quiet Storm#NA1", "quietstorm", "NA", "Smurf", 29, 41, None, false, 3_600),
+        ("Low Orbit#EUNE", "loworbit", "EUNE", "", 6, 230, rank("DIAMOND", "IV", 0, 9, 11), false, 90_000),
+    ];
+    let mut c = VaultContents::default();
+    for (i, (riot, user, region, note, icon, level, solo, pinned, ago_s)) in demo.into_iter().enumerate() {
+        c.upsert(VaultAccount {
+            id: format!("demo{i}"),
+            riot_id: riot.into(),
+            label: riot.into(),
+            username: user.into(),
+            password: "not-a-real-password".into(),
+            region: region.into(),
+            note: note.into(),
+            last_used: Some(now - ago_s),
+            updated_at: now,
+            pinned,
+            stats: Some(RankStats { profile_icon: icon, level, solo, checked_at: now, ..Default::default() }),
+            ..Default::default()
+        });
+    }
+    let key = VaultKey::create("demo-password").unwrap();
+    vault::write_file(&store::vault_file(&dir), &vault::encrypt(&c, &key).unwrap()).unwrap();
+    // Goes to the separate demo credential namespace (LOLVAULT_DATA_DIR is set).
+    store::remember_key(&key).unwrap();
 }

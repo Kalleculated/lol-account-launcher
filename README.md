@@ -52,11 +52,13 @@ Binary: `target\release\lol-login.exe`
 
 ## Tips
 
-- If the typing happens before the login screen is ready, raise the delay in Settings (⚙).
+- If the typing happens before the login screen is ready, raise the delay in Settings (gear icon).
 - Don't touch mouse/keyboard for the few seconds while it types.
-- Double-click a card to log in.
 - Accounts with 2FA still need the code entered manually.
 - Ctrl+F searches by name, username, Riot ID, region, note or rank (e.g. "gold"); Esc clears.
-- ☆ pins an account to the top.
-- ⋯ on a card copies username, password or Riot ID. Copied passwords stay out of the
+- The star next to a name (shown on hover) pins the account to the top, under "Pinned".
+- The ⋯ menu on a row edits the account or copies its username, password or Riot ID. Copied passwords stay out of the
   Windows clipboard history and are cleared after 30 s.
+- To preview the UI with fake data, point `LOLVAULT_DATA_DIR` at an empty folder and run
+  `cargo test write_demo_vault -- --ignored`, then start the app with the same variable set.
+  That folder gets its own credential entries, so your real vault, token and keys are untouched.

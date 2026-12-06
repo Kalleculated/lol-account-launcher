@@ -70,6 +70,10 @@ impl SyncConfig {
 // ---------- paths ----------
 
 pub fn data_dir() -> PathBuf {
+    // Override for demos/screenshots with a throwaway vault.
+    if let Some(d) = std::env::var_os("LOLVAULT_DATA_DIR").filter(|d| !d.is_empty()) {
+        return PathBuf::from(d);
+    }
     directories::ProjectDirs::from("", "", "LolAccountLauncher")
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
@@ -211,7 +215,14 @@ pub fn migrate_legacy(
 // ---------- keyring ----------
 
 fn entry(user: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, user).context("credential store unavailable")
+    // A demo data dir gets its own credentials, so it never touches the real
+    // remembered key, GitHub token or Riot API key.
+    let service = if std::env::var_os("LOLVAULT_DATA_DIR").is_some_and(|d| !d.is_empty()) {
+        "lol-account-launcher-demo"
+    } else {
+        KEYRING_SERVICE
+    };
+    keyring::Entry::new(service, user).context("credential store unavailable")
 }
 
 fn get_secret(user: &str) -> Option<String> {
