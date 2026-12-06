@@ -1,6 +1,6 @@
 [package]
 name = "lol-login"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 
 [dependencies]
@@ -12,7 +12,7 @@ chacha20poly1305 = "0.11.0"
 directories = "6.0.0"
 eframe = "0.38.0"
 getrandom = "0.4.3"
-image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"] }
 keyring = { version = "3", features = ["windows-native", "apple-native"] }
 resvg = { version = "0.50.0", default-features = false }
 rfd = "0.18.0"
@@ -24,3 +24,6 @@ zeroize = "1.9.2"
 [target."cfg(windows)".dependencies]
 enigo = "0.6.1"
 windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }
+
+[build-dependencies]
+winresource = "0.1"

@@ -2086,12 +2086,21 @@ fn apply_theme(ctx: &egui::Context) {
     });
 }
 
+fn window_icon() -> Arc<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/icon.png")).map(|i| i.to_rgba8());
+    Arc::new(match img {
+        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
+        Err(_) => egui::IconData::default(),
+    })
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Account Launcher")
             .with_inner_size([560.0, 640.0])
-            .with_min_inner_size([460.0, 420.0]),
+            .with_min_inner_size([460.0, 420.0])
+            .with_icon(window_icon()),
         ..Default::default()
     };
     eframe::run_native("Account Launcher", options, Box::new(|cc| Ok(Box::new(App::new(cc)))))
@@ -2173,4 +2182,35 @@ fn write_demo_vault() {
     vault::write_file(&store::vault_file(&dir), &vault::encrypt(&c, &key).unwrap()).unwrap();
     // Goes to the separate demo credential namespace (LOLVAULT_DATA_DIR is set).
     store::remember_key(&key).unwrap();
+}
+
+/// Renders assets/icon.svg to assets/icon.ico (16–256 px) and assets/icon.png.
+/// Run after editing the SVG: `cargo test write_app_icon -- --ignored`
+#[cfg(test)]
+#[test]
+#[ignore]
+fn write_app_icon() {
+    use image::codecs::ico::{IcoEncoder, IcoFrame};
+    let svg = std::fs::read("assets/icon.svg").unwrap();
+    let tree = resvg::usvg::Tree::from_data(&svg, &resvg::usvg::Options::default()).unwrap();
+    let render = |size: u32| {
+        let mut pm = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
+        let s = size as f32 / tree.size().width();
+        resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
+        // tiny-skia is premultiplied; PNG/ICO want straight alpha.
+        let rgba: Vec<u8> = pm.pixels().iter().flat_map(|p| {
+            let c = p.demultiply();
+            [c.red(), c.green(), c.blue(), c.alpha()]
+        }).collect();
+        image::RgbaImage::from_raw(size, size, rgba).unwrap()
+    };
+    let frames: Vec<IcoFrame> = [16, 20, 24, 32, 40, 48, 64, 128, 256]
+        .into_iter()
+        .map(|s| {
+            let img = render(s);
+            IcoFrame::as_png(img.as_raw(), s, s, image::ExtendedColorType::Rgba8).unwrap()
+        })
+        .collect();
+    IcoEncoder::new(std::fs::File::create("assets/icon.ico").unwrap()).encode_images(&frames).unwrap();
+    render(256).save("assets/icon.png").unwrap();
 }
