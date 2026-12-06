@@ -909,14 +909,21 @@ impl App {
         let dir = self.dir.clone();
         let s = &mut self.settings;
         let su = &mut self.settings_ui;
+        // Fill most of the app window instead of a small fixed box.
+        let screen = ctx.content_rect();
+        let width = (screen.width() - 40.0).clamp(300.0, 620.0);
+        let height = (screen.height() - 60.0).max(240.0);
         egui::Window::new("Settings")
+            .title_bar(false)
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([440.0, 0.0])
-            .open(&mut open)
+            .fixed_size([width, height])
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                if window_header(ui, "Settings") {
+                    open = false;
+                }
+                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                     ui.spacing_mut().item_spacing.y = 6.0;
                     field_label(ui, "RiotClientServices.exe (empty = auto-detect)");
                     changed |= ui
@@ -1205,6 +1212,33 @@ fn secondary_button(text: &str) -> egui::Button<'static> {
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(6))
         .min_size(Vec2::new(90.0, 32.0))
+}
+
+/// Title row with a large close button that turns red on hover; the whole
+/// button area is clickable. Returns true when it was clicked.
+fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
+    let mut clicked = false;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(16.0).color(GOLD).strong());
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(36.0, 28.0), egui::Sense::click());
+            let hovered = resp.hovered();
+            if hovered {
+                ui.painter().rect_filled(rect, egui::CornerRadius::same(6), DANGER);
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+            }
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "✕",
+                egui::FontId::proportional(16.0),
+                if hovered { Color32::WHITE } else { MUTED },
+            );
+            clicked = resp.on_hover_text("Close").clicked();
+        });
+    });
+    ui.separator();
+    clicked
 }
 
 fn icon_button(icon: &str) -> egui::Button<'static> {
