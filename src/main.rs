@@ -71,7 +71,6 @@ struct Gate {
 #[derive(Default)]
 struct Form {
     id: Option<String>, // Some = editing
-    label: String,
     username: String,
     password: String,
     show_password: bool,
@@ -349,7 +348,7 @@ impl App {
             return self.set_status(Status::Err("No password saved for this account — edit it first".into()));
         }
         acc.last_used = Some(store::now());
-        let name = acc.label.clone();
+        let name = acc.display_name().to_string();
         let account_id = acc.id.clone();
         let launch_league = self.settings.launch_league;
         let req = riot::LoginRequest {
@@ -476,6 +475,7 @@ impl App {
             match r.stats {
                 Ok(stats) => {
                     if let Some(rid) = r.riot_id.filter(|rid| *rid != acc.riot_id) {
+                        acc.label = rid.clone();
                         acc.riot_id = rid;
                         acc.updated_at = now;
                     }
@@ -534,7 +534,6 @@ impl App {
         }
         let id = f.id.clone().unwrap_or_else(store::new_id);
         let existing = self.vault.get(&id).cloned();
-        let label = if f.label.trim().is_empty() { f.username.trim().to_string() } else { f.label.trim().to_string() };
         let password = if f.password.is_empty() {
             existing.as_ref().map(|a| a.password.clone()).unwrap_or_default()
         } else {
@@ -545,6 +544,12 @@ impl App {
             f.error = "Riot ID must look like Name#TAG".into();
             return;
         }
+        // The Riot ID is the name. The label mirrors it so older versions show it too.
+        let label = if !riot_id.is_empty() {
+            riot_id.clone()
+        } else {
+            existing.as_ref().map(|a| a.label.clone()).filter(|l| !l.trim().is_empty()).unwrap_or_else(|| f.username.trim().to_string())
+        };
         let region = f.region.clone();
         // Keep the cached account id only while Riot ID and region are unchanged.
         let stats = existing.as_ref().and_then(|a| a.stats.clone()).map(|mut s| {
@@ -956,7 +961,6 @@ impl eframe::App for App {
                 if let Some(a) = self.vault.get(&id) {
                     self.form = Some(Form {
                         id: Some(a.id.clone()),
-                        label: a.label.clone(),
                         username: a.username.clone(),
                         region: a.region.clone(),
                         riot_id: a.riot_id.clone(),
@@ -1003,23 +1007,40 @@ fn matches_search(a: &VaultAccount, q: &str) -> bool {
     [&a.label, &a.username, &a.region, &a.note, &a.riot_id, &rank].iter().any(|f| f.to_lowercase().contains(q))
 }
 
-/// "Gold II · 54 LP · Lv 312" (solo queue, else flex).
+/// "Gold II · 54 LP" (solo queue, else flex).
 fn rank_line(s: &RankStats) -> String {
-    let rank = match (&s.solo, &s.flex) {
+    match (&s.solo, &s.flex) {
         (Some(r), _) => rank::describe(r),
         (None, Some(r)) => format!("{} (Flex)", rank::describe(r)),
         (None, None) => "Unranked".into(),
-    };
-    if s.level > 0 { format!("{rank} · Lv {}", s.level) } else { rank }
+    }
+}
+
+/// "10W 8L · 56% WR"
+fn win_loss(r: &vault::Rank) -> String {
+    let games = r.wins + r.losses;
+    if games == 0 {
+        return "0W 0L".into();
+    }
+    let wr = (r.wins * 100 + games / 2) / games;
+    format!("{}W {}L · {wr}% WR", r.wins, r.losses)
+}
+
+/// What follows the rank on a card: "10W 8L · 56% WR · Lv 312"
+fn rank_details(s: &RankStats) -> String {
+    let mut parts = Vec::new();
+    if let Some(r) = s.solo.as_ref().or(s.flex.as_ref()) {
+        parts.push(win_loss(r));
+    }
+    if s.level > 0 {
+        parts.push(format!("Lv {}", s.level));
+    }
+    parts.join(" · ")
 }
 
 fn rank_tooltip(s: &RankStats) -> String {
     let queue = |name: &str, r: &Option<vault::Rank>| match r {
-        Some(r) => {
-            let games = r.wins + r.losses;
-            let wr = if games > 0 { r.wins * 100 / games } else { 0 };
-            format!("{name}: {} — {}W {}L ({wr}%)", rank::describe(r), r.wins, r.losses)
-        }
+        Some(r) => format!("{name}: {} — {}", rank::describe(r), win_loss(r)),
         None => format!("{name}: unranked"),
     };
     format!("{}\n{}\nUpdated {}", queue("Solo/Duo", &s.solo), queue("Flex", &s.flex), ago(s.checked_at))
@@ -1056,16 +1077,30 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 // Avatar
+                let name = acc.display_name();
                 let (rect, _) = ui.allocate_exact_size(Vec2::splat(42.0), egui::Sense::hover());
-                ui.painter().circle_filled(rect.center(), 21.0, avatar_color(&acc.label));
+                ui.painter().circle_filled(rect.center(), 21.0, avatar_color(name));
                 ui.painter().circle_stroke(rect.center(), 21.0, Stroke::new(1.5, GOLD.gamma_multiply(0.7)));
-                let initial = acc.label.chars().next().unwrap_or('?').to_uppercase().to_string();
+                let initial = name.chars().next().unwrap_or('?').to_uppercase().to_string();
                 ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, initial, FontId::proportional(19.0), Color32::WHITE);
                 ui.add_space(8.0);
 
                 ui.vertical(|ui| {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(&acc.label).size(16.0).color(TEXT).strong());
+                        // Riot ID: "Name" bold, "#TAG" muted right after it.
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        match name.rsplit_once('#').filter(|_| !acc.riot_id.is_empty()) {
+                            Some((game_name, tag)) => {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 1.0;
+                                    ui.label(RichText::new(game_name).size(16.0).color(TEXT).strong());
+                                    ui.label(RichText::new(format!("#{tag}")).size(14.0).color(MUTED));
+                                });
+                            }
+                            None => {
+                                ui.label(RichText::new(name).size(16.0).color(TEXT).strong());
+                            }
+                        }
                         if !acc.region.is_empty() {
                             badge(ui, &acc.region);
                         }
@@ -1086,8 +1121,15 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction
                     }
                     ui.label(RichText::new(sub).color(MUTED).size(12.5));
                     if let Some(s) = &acc.stats {
-                        ui.label(RichText::new(rank_line(s)).color(tier_color(s)).size(12.0).strong())
-                            .on_hover_text(rank_tooltip(s));
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            ui.label(RichText::new(rank_line(s)).color(tier_color(s)).size(12.0).strong())
+                                .on_hover_text(rank_tooltip(s));
+                            let details = rank_details(s);
+                            if !details.is_empty() {
+                                ui.label(RichText::new(details).color(MUTED).size(12.0)).on_hover_text(rank_tooltip(s));
+                            }
+                        });
                     }
                     if let Some(t) = acc.last_used {
                         ui.label(RichText::new(format!("Last used {}", ago(t))).color(MUTED.gamma_multiply(0.8)).size(11.0));
@@ -1145,8 +1187,8 @@ impl App {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.spacing_mut().item_spacing.y = 6.0;
-                field_label(ui, "Display name");
-                ui.add(text_input(&mut form.label).hint_text("e.g. Main, Smurf…"));
+                field_label(ui, "Riot ID (shown as the name — filled in after the first login if empty)");
+                ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
                 field_label(ui, "Username");
                 ui.add(text_input(&mut form.username));
                 field_label(ui, if editing { "Password (leave empty to keep)" } else { "Password" });
@@ -1167,10 +1209,8 @@ impl App {
                             ui.selectable_value(&mut form.region, r.to_string(), *r);
                         }
                     });
-                field_label(ui, "Riot ID (for ranks — filled in after the first login)");
-                ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
                 field_label(ui, "Note");
-                ui.add(text_input(&mut form.note).hint_text("optional"));
+                ui.add(text_input(&mut form.note).hint_text("optional, e.g. Main, Smurf…"));
 
                 if !form.error.is_empty() {
                     ui.add_space(4.0);
@@ -1541,7 +1581,7 @@ impl App {
 
     fn switch_window(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_switch.clone() else { return };
-        let name = self.vault.get(&id).map(|a| a.label.clone()).unwrap_or_default();
+        let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
         let mut decision = None;
         egui::Window::new("Game running")
             .collapsible(false)
@@ -1583,7 +1623,7 @@ impl App {
 
     fn delete_window(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_delete.clone() else { return };
-        let name = self.vault.get(&id).map(|a| a.label.clone()).unwrap_or_default();
+        let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
         let mut decision = None;
         egui::Window::new("Delete account")
             .collapsible(false)
@@ -1882,6 +1922,11 @@ mod tests {
         assert!(matches_search(&a, "kalle"));
         assert!(matches_search(&a, "gold"));
         assert!(!matches_search(&a, "diamond"));
-        assert_eq!(rank_line(a.stats.as_ref().unwrap()), "Gold II · 5 LP · Lv 30");
+        let s = a.stats.as_ref().unwrap();
+        assert_eq!(rank_line(s), "Gold II · 5 LP");
+        assert_eq!(rank_details(s), "0W 0L · Lv 30");
+        let r = vault::Rank { wins: 10, losses: 8, ..Default::default() };
+        assert_eq!(win_loss(&r), "10W 8L · 56% WR");
+        assert_eq!(a.display_name(), "Kalle#EUW");
     }
 }

@@ -84,6 +84,13 @@ pub struct Rank {
     pub losses: u32,
 }
 
+impl VaultAccount {
+    /// Name shown in the app: the Riot ID, else the old display name, else the username.
+    pub fn display_name(&self) -> &str {
+        [&self.riot_id, &self.label, &self.username].into_iter().map(|s| s.trim()).find(|s| !s.is_empty()).unwrap_or("?")
+    }
+}
+
 impl VaultContents {
     pub fn live(&self) -> impl Iterator<Item = &VaultAccount> {
         self.accounts.iter().filter(|a| !a.deleted)

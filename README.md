@@ -33,7 +33,8 @@ Binary: `target\release\lol-login.exe`
 
 ## Ranks
 
-- With "Start League after login" on, rank (Solo/Flex), LP and level are read from the
+- Accounts are shown by their Riot ID (Name#TAG). With "Start League after login" on,
+  rank (Solo/Flex), LP, wins/losses, win rate and level are read from the
   League client after each login, and the Riot ID is filled in automatically.
 - Optional: paste a Riot API key (developer.riotgames.com) in Settings to refresh all
   accounts with a Riot ID at once (🔄 in the header, and automatically every 30 min on
