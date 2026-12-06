@@ -27,7 +27,11 @@ pub struct Settings {
     pub launch_league: bool,
     /// Close the launcher after a successful login
     pub close_after_login: bool,
+    /// Look for a newer release on GitHub at start.
+    pub check_updates: bool,
     pub sync: SyncConfig,
+    /// Stats-site buttons shown on each account.
+    pub links: crate::links::LinkSettings,
 }
 
 impl Default for Settings {
@@ -37,7 +41,9 @@ impl Default for Settings {
             login_delay_secs: 3.0,
             launch_league: true,
             close_after_login: false,
+            check_updates: true,
             sync: SyncConfig::default(),
+            links: Default::default(),
         }
     }
 }

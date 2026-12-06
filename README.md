@@ -53,6 +53,20 @@ Binary: `target\release\lol-login.exe`
   start). Personal dev keys expire after 24 h. The key stays in Windows Credential
   Manager and is never synced or committed.
 
+## Updates
+
+The launcher checks GitHub for a newer release on start (Settings can turn this off). When one is
+out, an **Update** button appears top right: it downloads the new exe, checks it against the
+SHA-256 checksum GitHub publishes for the release, swaps it in and restarts. The download icon
+next to the gear checks by hand. If the exe sits in a protected folder (e.g. Program Files), the
+swap fails; then download the release manually.
+
+## Profile links
+
+Settings → Profile links adds buttons next to Play that open an account on DPM.LOL, DeepLoL,
+U.GG, OP.GG or League of Graphs. They show for accounts with a Riot ID (and a region, except
+DPM). Site icons are fetched once via Google's favicon service and cached.
+
 ## Backup
 
 - Settings → Backup → "Export backup…" writes an encrypted `.lolvault` file (same master

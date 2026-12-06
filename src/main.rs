@@ -1,9 +1,11 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod icons;
+mod links;
 mod rank;
 mod riot;
 mod store;
+mod update;
 mod sync;
 mod vault;
 
@@ -130,6 +132,24 @@ enum SyncView {
 }
 
 #[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Available(update::Release),
+    Installing,
+    /// New exe is in place: start it and close this one.
+    Installed(PathBuf),
+}
+
+#[derive(Default)]
+struct UpdateShared {
+    state: UpdateState,
+    /// Open the update dialog (a manual check found a release).
+    prompt: bool,
+}
+
+#[derive(Default)]
 struct SyncShared {
     running: bool,
     done: Option<(u64, Result<SyncOutcome, SyncError>)>,
@@ -164,6 +184,8 @@ struct App {
     sync_due: Option<Instant>,
     /// Bumped on every local change, so a finished sync knows if it is stale.
     generation: u64,
+    update: Arc<Mutex<UpdateShared>>,
+    show_update: bool,
 }
 
 impl App {
@@ -195,7 +217,13 @@ impl App {
             sync_view: SyncView::Idle,
             sync_due: None,
             generation: 0,
+            update: Arc::default(),
+            show_update: false,
         };
+        update::cleanup_old();
+        if app.settings.check_updates {
+            app.check_update(&cc.egui_ctx, false);
+        }
 
         match vault::read_file(&store::vault_file(&app.dir)) {
             Ok(Some(bytes)) => {
@@ -243,6 +271,145 @@ impl App {
             }
         } else {
             store::forget_key();
+        }
+    }
+
+    // ---------- updates ----------
+
+    /// Look for a newer release. A manual check reports "up to date" and
+    /// errors in the status bar and opens the dialog; the start-up one is quiet.
+    fn check_update(&self, ctx: &egui::Context, manual: bool) {
+        {
+            let mut u = self.update.lock().unwrap();
+            match u.state {
+                UpdateState::Checking | UpdateState::Installing | UpdateState::Installed(_) => return,
+                UpdateState::Available(_) if manual => {
+                    u.prompt = true;
+                    return;
+                }
+                _ => u.state = UpdateState::Checking,
+            }
+        }
+        let (shared, status, ctx) = (self.update.clone(), self.status.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let res = update::latest();
+            let mut u = shared.lock().unwrap();
+            u.state = UpdateState::Idle;
+            match res {
+                Ok(r) if update::is_newer(&r.version, update::current()) => {
+                    u.prompt = manual;
+                    u.state = UpdateState::Available(r);
+                }
+                Ok(_) if manual => {
+                    *status.lock().unwrap() = Status::Ok(format!("You're on the latest version (v{})", update::current()));
+                }
+                Err(e) if manual => *status.lock().unwrap() = Status::Err(format!("Update check failed: {e:#}")),
+                _ => {}
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_update(&self, ctx: &egui::Context) {
+        let rel = {
+            let mut u = self.update.lock().unwrap();
+            let UpdateState::Available(r) = &u.state else { return };
+            let r = r.clone();
+            u.state = UpdateState::Installing;
+            r
+        };
+        self.set_status(Status::Busy(format!("Downloading v{}…", rel.version)));
+        let (shared, status, ctx) = (self.update.clone(), self.status.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let res = update::install(&rel);
+            let mut u = shared.lock().unwrap();
+            match res {
+                Ok(exe) => u.state = UpdateState::Installed(exe),
+                Err(e) => {
+                    *status.lock().unwrap() = Status::Err(format!("Update failed: {e:#}"));
+                    u.state = UpdateState::Available(rel);
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    /// Per frame: open the dialog when asked, restart once installed.
+    fn poll_update(&mut self, ctx: &egui::Context) {
+        let mut u = self.update.lock().unwrap();
+        if std::mem::take(&mut u.prompt) {
+            self.show_update = true;
+        }
+        if !matches!(u.state, UpdateState::Installed(_)) {
+            return;
+        }
+        let UpdateState::Installed(exe) = std::mem::take(&mut u.state) else { return };
+        drop(u);
+        match std::process::Command::new(&exe).spawn() {
+            Ok(_) => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Err(_) => self.set_status(Status::Ok("Updated — restart the launcher to use the new version".into())),
+        }
+    }
+
+    fn update_window(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        // None while installing.
+        let rel = match &self.update.lock().unwrap().state {
+            UpdateState::Available(r) => Some(r.clone()),
+            UpdateState::Installing => None,
+            _ => {
+                self.show_update = false;
+                return;
+            }
+        };
+        let mut close = false;
+        let mut install = false;
+        egui::Window::new("Update")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size([340.0, 0.0])
+            .show(ctx, |ui| {
+                if window_header(ui, "Update available") {
+                    close = true;
+                }
+                let Some(rel) = &rel else {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(14.0).color(ACCENT));
+                        ui.label(RichText::new("Downloading and installing…").color(TEXT));
+                    });
+                    ui.label(RichText::new("The launcher restarts by itself when it's done.").color(MUTED).size(11.5));
+                    return;
+                };
+                ui.label(
+                    RichText::new(format!("Version {} is available — you have {}.", rel.version, update::current())).color(TEXT),
+                );
+                if !rel.page.is_empty() {
+                    ui.hyperlink_to(RichText::new("What's new").color(ACCENT).size(12.0), &rel.page);
+                }
+                ui.label(
+                    RichText::new("The new version is downloaded from GitHub, checked against its checksum, and the launcher restarts.")
+                        .color(MUTED)
+                        .size(11.5),
+                );
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Update and restart")).clicked() {
+                        install = true;
+                    }
+                    if ui.add(secondary_button("Later")).clicked() {
+                        close = true;
+                    }
+                });
+            });
+        if close {
+            self.show_update = false;
+        }
+        if install {
+            self.install_update(ctx);
         }
     }
 
@@ -805,6 +972,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.poll_sync();
+        self.poll_update(&ctx);
         if let Some(due) = self.sync_due {
             let now = Instant::now();
             if due <= now {
@@ -843,6 +1011,32 @@ impl eframe::App for App {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
                                 self.show_settings = !self.show_settings;
+                            }
+                            // Update: accent "Update" pill when a newer release is known,
+                            // otherwise a quiet "check for updates" icon.
+                            let available = match &self.update.lock().unwrap().state {
+                                UpdateState::Available(r) => Some(Some(r.version.clone())),
+                                UpdateState::Checking | UpdateState::Installing => Some(None),
+                                _ => None,
+                            };
+                            match available {
+                                Some(Some(v)) => {
+                                    if tinted_button(ui, Glyph::Download, "Update", true, false)
+                                        .on_hover_text(format!("Version {v} is available"))
+                                        .clicked()
+                                    {
+                                        self.show_update = true;
+                                    }
+                                }
+                                Some(None) => {
+                                    ui.add_sized([30.0, 30.0], egui::Spinner::new().size(14.0).color(ACCENT));
+                                }
+                                None => {
+                                    let tip = format!("Check for updates (v{})", update::current());
+                                    if glyph_button(ui, Glyph::Download, &tip).clicked() {
+                                        self.check_update(&ctx, true);
+                                    }
+                                }
                             }
                             if self.has_riot_key {
                                 if refreshing {
@@ -962,7 +1156,7 @@ impl eframe::App for App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for acc in list {
-                                    let a = account_card(ui, acc, busy, self.settings.launch_league, &mut self.icons);
+                                    let a = account_card(ui, acc, busy, self.settings.launch_league, &self.settings.links, &mut self.icons);
                                     if !matches!(a, CardAction::None) {
                                         card_action = Some((acc.id.clone(), a));
                                     }
@@ -995,6 +1189,7 @@ impl eframe::App for App {
 
         self.form_window(&ctx);
         self.settings_window(&ctx);
+        self.update_window(&ctx);
         self.delete_window(&ctx);
         self.switch_window(&ctx);
         self.reunlock_window(&ctx);
@@ -1090,7 +1285,14 @@ fn tier_color(s: &RankStats) -> Color32 {
     }
 }
 
-fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, launch_league: bool, icons: &mut icons::Icons) -> CardAction {
+fn account_card(
+    ui: &mut egui::Ui,
+    acc: &VaultAccount,
+    busy: bool,
+    launch_league: bool,
+    links: &links::LinkSettings,
+    icons: &mut icons::Icons,
+) -> CardAction {
     let mut action = CardAction::None;
     let id = ui.make_persistent_id(&acc.id);
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -1130,12 +1332,21 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, launch_league
                 }
                 ui.add_space(8.0);
 
+                // Stats-site links for this account, in settings order. The text
+                // column leaves room for them so they line up on every row.
+                let sites: Vec<_> = rank::split_riot_id(&acc.riot_id)
+                    .map(|(n, t)| links.enabled().filter_map(|s| Some((s, s.profile_url(&acc.region, n, t)?))).collect())
+                    .unwrap_or_default();
+                let links_w = if sites.is_empty() { 0.0 } else { 6.0 + 32.0 * sites.len() as f32 };
+                let text_w = (ui.available_width() - 34.0 - 88.0 - links_w - 8.0).max(90.0);
+
                 ui.vertical(|ui| {
+                    ui.set_max_width(text_w);
                     ui.spacing_mut().item_spacing.y = 2.0;
                     let riot = (!acc.riot_id.is_empty()).then(|| rank::split_riot_id(&acc.riot_id)).flatten();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.label(RichText::new(riot.map_or(name, |(n, _)| n)).size(15.0).color(TEXT).strong());
+                        ui.add(egui::Label::new(RichText::new(riot.map_or(name, |(n, _)| n)).size(15.0).color(TEXT).strong()).truncate());
                         if let Some((_, tag)) = riot {
                             ui.label(RichText::new(format!("#{tag}")).color(MUTED).size(13.0));
                         }
@@ -1171,7 +1382,7 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, launch_league
                             let details = rank_details(s);
                             if !details.is_empty() {
                                 ui.add_space(2.0);
-                                ui.label(RichText::new(details).color(MUTED).size(12.0)).on_hover_text(rank_tooltip(s));
+                                ui.add(egui::Label::new(RichText::new(details).color(MUTED).size(12.0)).truncate()).on_hover_text(rank_tooltip(s));
                             }
                         }
                     });
@@ -1184,7 +1395,7 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, launch_league
                     if let Some(t) = acc.last_used {
                         sub.push_str(&format!("  ·  {}", ago(t)));
                     }
-                    ui.label(RichText::new(sub).color(MUTED.gamma_multiply(0.8)).size(11.0));
+                    ui.add(egui::Label::new(RichText::new(sub).color(MUTED.gamma_multiply(0.8)).size(11.0)).truncate());
                 });
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1218,6 +1429,18 @@ fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool, launch_league
                     };
                     if tinted_button(ui, Glyph::Play, label, !busy, hovered).on_hover_text(tip).clicked() {
                         action = CardAction::Login;
+                    }
+
+                    // Stats-site buttons, left of Play, in settings order.
+                    // In a very narrow window, only as many as fit; the rest drop off the end.
+                    let fit = ((ui.available_width() - 2.0) / 32.0).max(0.0) as usize;
+                    if !sites.is_empty() && fit > 0 {
+                        ui.add_space(6.0);
+                    }
+                    for (site, url) in sites.into_iter().take(fit).rev() {
+                        if site_button(ui, icons, site).on_hover_text(format!("Open on {}", site.name())).clicked() {
+                            ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                        }
                     }
                 });
             });
@@ -1337,6 +1560,9 @@ impl App {
                     ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
                     changed |= ui.checkbox(&mut s.close_after_login, "Close launcher after login").changed();
+                    changed |= ui
+                        .checkbox(&mut s.check_updates, format!("Check for updates on start (you have v{})", update::current()))
+                        .changed();
 
                     ui.add_space(8.0);
                     ui.separator();
@@ -1386,6 +1612,24 @@ impl App {
                         }
                         if remembered && ui.add(secondary_button("Forget this PC")).on_hover_text("Ask for the master password on every start").clicked() {
                             action = Some(SettingsAction::Forget);
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("Profile links").color(TEXT).strong());
+                    ui.label(
+                        RichText::new(
+                            "Buttons next to Play that open the account on these sites. \
+                             Shown for accounts with a Riot ID (and a region, except DPM).",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing.x = 14.0;
+                        for site in links::ALL {
+                            changed |= ui.checkbox(s.links.get_mut(site), site.name()).changed();
                         }
                     });
 
@@ -1878,6 +2122,7 @@ fn section_label(ui: &mut egui::Ui, title: &str, count: usize) {
 enum Glyph {
     Play,
     Plus,
+    Download,
     Gear,
     Refresh,
     Dots,
@@ -1901,6 +2146,12 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, g: Glyph, col: Color32)
         Glyph::Plus => {
             p.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], st);
             p.line_segment([c - vec2(0.0, r), c + vec2(0.0, r)], st);
+        }
+        Glyph::Download => {
+            // Arrow into a tray.
+            p.line_segment([c + vec2(0.0, -r), c + vec2(0.0, 0.35 * r)], st);
+            p.add(Shape::line(vec![c + vec2(-0.5 * r, -0.15 * r), c + vec2(0.0, 0.4 * r), c + vec2(0.5 * r, -0.15 * r)], st));
+            p.add(Shape::line(vec![c + vec2(-r, 0.3 * r), c + vec2(-r, r), c + vec2(r, r), c + vec2(r, 0.3 * r)], st));
         }
         Glyph::Close => {
             p.line_segment([c - vec2(r, r), c + vec2(r, r)], st);
@@ -1983,6 +2234,34 @@ fn paint_glyph_button(ui: &egui::Ui, resp: &egui::Response, g: Glyph) {
         ui.painter().rect_filled(resp.rect, CornerRadius::same(8), CARD_HOVER);
     }
     paint_glyph(ui.painter(), resp.rect.center(), 7.0, g, if lit { TEXT } else { MUTED });
+}
+
+/// Small square button showing a stats site's favicon (a letter until it loads).
+fn site_button(ui: &mut egui::Ui, icons: &mut icons::Icons, site: links::Site) -> egui::Response {
+    let resp = ui.add(egui::Button::new("").frame(false).min_size(Vec2::splat(28.0)));
+    let lit = resp.hovered() || resp.has_focus();
+    let painter = ui.painter();
+    painter.rect(
+        resp.rect,
+        CornerRadius::same(7),
+        if lit { BORDER } else { Color32::TRANSPARENT },
+        Stroke::new(1.0, if lit { MUTED.gamma_multiply(0.6) } else { BORDER }),
+        egui::StrokeKind::Inside,
+    );
+    let icon_rect = egui::Rect::from_center_size(resp.rect.center(), Vec2::splat(16.0));
+    match icons.get(ui.ctx(), icons::Icon::Site(site.domain())) {
+        Some(tex) => {
+            let tint = if lit { Color32::WHITE } else { Color32::from_white_alpha(215) };
+            egui::Image::from_texture(egui::load::SizedTexture::from_handle(tex))
+                .tint(tint)
+                .corner_radius(3)
+                .paint_at(ui, icon_rect);
+        }
+        None => {
+            painter.text(icon_rect.center(), egui::Align2::CENTER_CENTER, site.letter(), FontId::proportional(12.0), if lit { TEXT } else { MUTED });
+        }
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 fn glyph_button(ui: &mut egui::Ui, g: Glyph, tip: &str) -> egui::Response {
@@ -2098,7 +2377,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Account Launcher")
-            .with_inner_size([560.0, 640.0])
+            .with_inner_size([660.0, 640.0])
             .with_min_inner_size([460.0, 420.0])
             .with_icon(window_icon()),
         ..Default::default()

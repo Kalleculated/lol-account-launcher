@@ -1,5 +1,6 @@
 //! Summoner icons and rank crests, fetched once from CommunityDragon (which
-//! mirrors the League client's images), cached on disk and kept as textures.
+//! mirrors the League client's images) plus stats-site favicons, cached on
+//! disk and kept as textures.
 
 use eframe::egui::{self, ColorImage, TextureHandle, TextureOptions};
 use std::{
@@ -17,6 +18,8 @@ pub enum Icon {
     Profile(u32),
     /// Small rank crest: "gold", "emerald", … or "unranked".
     Crest(String),
+    /// Favicon of a stats site, by domain.
+    Site(&'static str),
 }
 
 impl Icon {
@@ -24,6 +27,7 @@ impl Icon {
         match self {
             Icon::Profile(id) => format!("profile-{id}.jpg"),
             Icon::Crest(t) => format!("crest-{t}.svg"),
+            Icon::Site(d) => format!("site-{d}.png"),
         }
     }
 
@@ -32,6 +36,7 @@ impl Icon {
             Icon::Profile(id) => {
                 format!("{CDRAGON}/rcp-be-lol-game-data/global/default/v1/profile-icons/{id}.jpg")
             }
+            Icon::Site(d) => format!("https://www.google.com/s2/favicons?domain={d}&sz=64"),
             Icon::Crest(t) => {
                 format!("{CDRAGON}/rcp-fe-lol-static-assets/global/default/images/ranked-mini-crests/{t}.svg")
             }
@@ -101,6 +106,11 @@ fn fetch(url: &str) -> Option<Vec<u8>> {
 /// Profile icons are scaled to 96 px; crests are rendered at 48 px.
 pub fn decode(icon: &Icon, bytes: &[u8]) -> Option<ColorImage> {
     match icon {
+        Icon::Site(_) => {
+            let img = image::load_from_memory(bytes).ok()?;
+            let img = img.resize_exact(32, 32, image::imageops::FilterType::Triangle).to_rgba8();
+            Some(ColorImage::from_rgba_unmultiplied([32, 32], img.as_raw()))
+        }
         Icon::Profile(_) => {
             let img = image::load_from_memory(bytes).ok()?;
             let img = img.resize_exact(96, 96, image::imageops::FilterType::Triangle).to_rgba8();
