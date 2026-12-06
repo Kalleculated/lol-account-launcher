@@ -2573,17 +2573,48 @@ fn main() -> eframe::Result {
     // Started by "Start with Windows", or set to start minimized: go straight to the tray.
     let start_hidden =
         std::env::args().any(|a| a == tray::AUTOSTART_ARG) || Settings::load(&store::data_dir()).start_minimized;
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("Account Launcher")
-            .with_inner_size([660.0, 640.0])
-            .with_min_inner_size([460.0, 420.0])
-            .with_icon(window_icon())
-            .with_visible(!start_hidden),
-        ..Default::default()
+    let run = |renderer| {
+        let options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title("Account Launcher")
+                .with_inner_size([660.0, 640.0])
+                .with_min_inner_size([460.0, 420.0])
+                .with_icon(window_icon())
+                .with_visible(!start_hidden),
+            renderer,
+            ..Default::default()
+        };
+        eframe::run_native("Account Launcher", options, Box::new(move |cc| {
+            APP_STARTED.store(true, Ordering::SeqCst);
+            Ok(Box::new(App::new(cc, start_hidden)))
+        }))
     };
-    eframe::run_native("Account Launcher", options, Box::new(move |cc| Ok(Box::new(App::new(cc, start_hidden)))))
+    // OpenGL (glow) needs far less memory than wgpu, which loads the driver's
+    // Direct3D and OpenGL parts. wgpu stays as the fallback for PCs where
+    // OpenGL fails (some remote desktops and VMs, very old GPUs).
+    // LOLVAULT_RENDERER=wgpu skips OpenGL.
+    if std::env::var("LOLVAULT_RENDERER").is_ok_and(|r| r.eq_ignore_ascii_case("wgpu")) {
+        return run(eframe::Renderer::Wgpu);
+    }
+    // eframe panics (rather than erroring) when it can't set up OpenGL. Only
+    // failures before the app started fall back; a panic in the app itself
+    // goes on as a panic.
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(eframe::Renderer::Glow))) {
+        Ok(Err(e)) if !APP_STARTED.load(Ordering::SeqCst) => {
+            eprintln!("OpenGL failed ({e}), retrying with wgpu");
+            run(eframe::Renderer::Wgpu)
+        }
+        Err(_) if !APP_STARTED.load(Ordering::SeqCst) => {
+            eprintln!("OpenGL failed, retrying with wgpu");
+            run(eframe::Renderer::Wgpu)
+        }
+        Ok(res) => res,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
+
+/// Set once the renderer is up and the app is created.
+static APP_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(test)]
 mod tests {

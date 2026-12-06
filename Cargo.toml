@@ -10,7 +10,7 @@ argon2 = "0.6.0"
 base64 = "0.23.1"
 chacha20poly1305 = "0.11.0"
 directories = "6.0.0"
-eframe = "0.38.0"
+eframe = { version = "0.38.0", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "glow", "wgpu"] }
 getrandom = "0.4.3"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "ico"] }
 keyring = { version = "3", features = ["windows-native", "apple-native"] }

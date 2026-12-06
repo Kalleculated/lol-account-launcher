@@ -82,6 +82,11 @@ Settings:
 - **Start with Windows**: adds an entry under `HKCU\…\CurrentVersion\Run` that starts the launcher
   in the tray. Moving the exe breaks it; toggle it off and on again afterwards.
 
+The window is drawn with OpenGL, which keeps memory low (about 75 MB). If OpenGL can't start
+(some remote desktops and virtual machines), the launcher falls back to Direct3D/Vulkan via wgpu
+on its own, using more memory. Setting the environment variable `LOLVAULT_RENDERER=wgpu` skips
+OpenGL.
+
 ## Backup
 
 - Settings → Backup → "Export backup…" writes an encrypted `.lolvault` file (same master
