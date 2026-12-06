@@ -1,21 +1,19 @@
-use anyhow::{Context, Result};
+//! Local files, settings, keyring helpers and the one-time migration from
+//! the old accounts.json + per-account Credential Manager entries.
+
+use crate::vault::{self, VaultAccount, VaultContents, VaultKey};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::{fs, path::PathBuf, time::{SystemTime, UNIX_EPOCH}};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 const KEYRING_SERVICE: &str = "lol-account-launcher";
-
-#[derive(Clone, Serialize, Deserialize)]
-pub struct Account {
-    pub id: String,
-    pub label: String,
-    pub username: String,
-    #[serde(default)]
-    pub region: String,
-    #[serde(default)]
-    pub note: String,
-    #[serde(default)]
-    pub last_used: Option<u64>,
-}
+const TOKEN_ENTRY: &str = "github-token";
+const KEY_ENTRY: &str = "vault-key";
+pub const DEFAULT_REMOTE_PATH: &str = "vault.lolvault";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -28,6 +26,7 @@ pub struct Settings {
     pub launch_league: bool,
     /// Close the launcher after a successful login
     pub close_after_login: bool,
+    pub sync: SyncConfig,
 }
 
 impl Default for Settings {
@@ -37,17 +36,37 @@ impl Default for Settings {
             login_delay_secs: 3.0,
             launch_league: true,
             close_after_login: false,
+            sync: SyncConfig::default(),
         }
     }
 }
 
-#[derive(Default, Serialize, Deserialize)]
-pub struct Data {
-    #[serde(default)]
-    pub accounts: Vec<Account>,
-    #[serde(default)]
-    pub settings: Settings,
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SyncConfig {
+    /// "owner/name"; empty = sync off.
+    pub repo: String,
+    /// File path inside the repo.
+    pub path: String,
+    /// Blob sha of the remote file we last merged with.
+    pub last_remote_sha: String,
+    /// Local changes not yet pushed.
+    pub pending_push: bool,
+    /// Unix secs of the last successful sync.
+    pub last_sync: Option<u64>,
 }
+
+impl SyncConfig {
+    pub fn enabled(&self) -> bool {
+        !self.repo.is_empty()
+    }
+
+    pub fn remote_path(&self) -> &str {
+        if self.path.is_empty() { DEFAULT_REMOTE_PATH } else { &self.path }
+    }
+}
+
+// ---------- paths ----------
 
 pub fn data_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "LolAccountLauncher")
@@ -55,27 +74,192 @@ pub fn data_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
-fn data_file() -> PathBuf {
-    data_dir().join("accounts.json")
+pub fn settings_file(dir: &Path) -> PathBuf {
+    dir.join("settings.json")
 }
 
-impl Data {
-    pub fn load() -> Self {
-        fs::read_to_string(data_file())
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
+pub fn vault_file(dir: &Path) -> PathBuf {
+    dir.join("vault.lolvault")
+}
+
+fn legacy_file(dir: &Path) -> PathBuf {
+    dir.join("accounts.json")
+}
+
+// ---------- settings ----------
+
+impl Settings {
+    /// settings.json, falling back to the settings block of a legacy accounts.json.
+    pub fn load(dir: &Path) -> Self {
+        let read = |p: PathBuf| fs::read_to_string(p).ok();
+        if let Some(s) = read(settings_file(dir)) {
+            return serde_json::from_str(&s).unwrap_or_default();
+        }
+        read(legacy_file(dir))
+            .and_then(|s| serde_json::from_str::<LegacyData>(&s).ok())
+            .map(|d| d.settings)
             .unwrap_or_default()
     }
 
-    pub fn save(&self) -> Result<()> {
-        let path = data_file();
-        fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("json.tmp");
-        fs::write(&tmp, serde_json::to_string_pretty(self)?)?;
-        fs::rename(tmp, path)?;
-        Ok(())
+    pub fn save(&self, dir: &Path) -> Result<()> {
+        vault::write_file(&settings_file(dir), serde_json::to_string_pretty(self)?.as_bytes())
     }
 }
+
+// ---------- legacy + migration ----------
+
+#[derive(Deserialize)]
+struct LegacyAccount {
+    id: String,
+    #[serde(default)]
+    label: String,
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    region: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    last_used: Option<u64>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct LegacyData {
+    accounts: Vec<LegacyAccount>,
+    settings: Settings,
+}
+
+fn load_legacy(dir: &Path) -> Option<LegacyData> {
+    let s = fs::read_to_string(legacy_file(dir)).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+/// Number of accounts in a legacy accounts.json waiting to be migrated.
+pub fn legacy_account_count(dir: &Path) -> usize {
+    load_legacy(dir).map(|d| d.accounts.len()).unwrap_or(0)
+}
+
+pub struct Migrated {
+    pub contents: VaultContents,
+    /// Ids whose passwords were moved (their keyring entries can go).
+    pub migrated_ids: Vec<String>,
+    /// Labels of accounts with no saved password.
+    pub missing_passwords: Vec<String>,
+}
+
+/// Build a vault from the legacy files, write it, verify it reads back, then
+/// rename accounts.json. Does not delete keyring entries — the caller does
+/// that afterwards with `migrated_ids`.
+pub fn migrate_legacy(
+    dir: &Path,
+    key: &VaultKey,
+    password_of: impl Fn(&str) -> Option<String>,
+) -> Result<Migrated> {
+    let legacy = load_legacy(dir).unwrap_or_default();
+    let now = now();
+    let mut contents = VaultContents::default();
+    let mut migrated_ids = Vec::new();
+    let mut missing_passwords = Vec::new();
+    for a in legacy.accounts {
+        let password = match password_of(&a.id) {
+            Some(p) => {
+                migrated_ids.push(a.id.clone());
+                p
+            }
+            None => {
+                missing_passwords.push(if a.label.is_empty() { a.username.clone() } else { a.label.clone() });
+                String::new()
+            }
+        };
+        contents.upsert(VaultAccount {
+            id: a.id,
+            label: a.label,
+            username: a.username,
+            password,
+            region: a.region,
+            note: a.note,
+            last_used: a.last_used,
+            updated_at: now,
+            deleted: false,
+        });
+    }
+    contents.normalize(now);
+
+    // Settings move to settings.json (keep any that already exist).
+    if !settings_file(dir).exists() {
+        legacy.settings.save(dir)?;
+    }
+
+    let path = vault_file(dir);
+    vault::write_file(&path, &vault::encrypt(&contents, key)?)?;
+    let back = vault::read_file(&path)?.context("vault vanished after writing")?;
+    match vault::decrypt(&back, key) {
+        Ok(c) if c == contents => {}
+        _ => bail!("vault did not read back correctly; old data left untouched"),
+    }
+
+    let legacy_path = legacy_file(dir);
+    if legacy_path.exists() {
+        fs::rename(&legacy_path, dir.join("accounts.json.migrated")).context("could not rename accounts.json")?;
+    }
+    Ok(Migrated { contents, migrated_ids, missing_passwords })
+}
+
+// ---------- keyring ----------
+
+fn entry(user: &str) -> Result<keyring::Entry> {
+    keyring::Entry::new(KEYRING_SERVICE, user).context("credential store unavailable")
+}
+
+fn get_secret(user: &str) -> Option<String> {
+    entry(user).ok()?.get_password().ok()
+}
+
+fn set_secret(user: &str, value: &str) -> Result<()> {
+    entry(user)?.set_password(value).context("could not save to the credential manager")
+}
+
+fn delete_secret(user: &str) {
+    if let Ok(e) = entry(user) {
+        let _ = e.delete_credential();
+    }
+}
+
+/// Old per-account password (pre-vault).
+pub fn legacy_password(id: &str) -> Option<String> {
+    get_secret(id)
+}
+
+pub fn delete_legacy_password(id: &str) {
+    delete_secret(id)
+}
+
+pub fn github_token() -> Option<String> {
+    get_secret(TOKEN_ENTRY).filter(|t| !t.is_empty())
+}
+
+pub fn set_github_token(token: &str) -> Result<()> {
+    set_secret(TOKEN_ENTRY, token.trim())
+}
+
+pub fn delete_github_token() {
+    delete_secret(TOKEN_ENTRY)
+}
+
+pub fn remembered_key() -> Option<VaultKey> {
+    VaultKey::from_remembered(&get_secret(KEY_ENTRY)?)
+}
+
+pub fn remember_key(key: &VaultKey) -> Result<()> {
+    set_secret(KEY_ENTRY, &key.to_remembered())
+}
+
+pub fn forget_key() {
+    delete_secret(KEY_ENTRY)
+}
+
+// ---------- misc ----------
 
 pub fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -86,23 +270,60 @@ pub fn new_id() -> String {
     format!("{nanos:x}")
 }
 
-// Passwords never touch the JSON file: they live in the OS credential store
-// (Windows Credential Manager / macOS Keychain).
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::vault::tests::test_key;
 
-fn entry(id: &str) -> Result<keyring::Entry> {
-    keyring::Entry::new(KEYRING_SERVICE, id).context("credential store unavailable")
-}
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("lolvault-test-{name}-{}", new_id()));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
 
-pub fn set_password(id: &str, password: &str) -> Result<()> {
-    entry(id)?.set_password(password).context("could not save password")
-}
+    #[test]
+    fn migration_moves_accounts_and_passwords() {
+        let dir = temp_dir("migrate");
+        fs::write(
+            legacy_file(&dir),
+            r#"{"accounts":[
+                {"id":"1","label":"Main","username":"mainuser","region":"EUW","note":"n","last_used":42},
+                {"id":"2","label":"Smurf","username":"smurfuser","region":"","note":""}
+              ],
+              "settings":{"riot_client_path":"C:\\x.exe","login_delay_secs":5.0,"launch_league":false,"close_after_login":true}}"#,
+        )
+        .unwrap();
+        let key = test_key("pw");
+        let m = migrate_legacy(&dir, &key, |id| (id == "1").then(|| "secret1".to_string())).unwrap();
 
-pub fn get_password(id: &str) -> Result<String> {
-    entry(id)?.get_password().context("no saved password for this account")
-}
+        assert_eq!(m.migrated_ids, ["1"]);
+        assert_eq!(m.missing_passwords, ["Smurf"]);
+        let bytes = fs::read(vault_file(&dir)).unwrap();
+        let c = vault::decrypt(&bytes, &key).unwrap();
+        assert_eq!(c.live_count(), 2);
+        let main = c.get("1").unwrap();
+        assert_eq!((main.username.as_str(), main.password.as_str(), main.last_used), ("mainuser", "secret1", Some(42)));
+        assert_eq!(c.get("2").unwrap().password, "");
 
-pub fn delete_password(id: &str) {
-    if let Ok(e) = entry(id) {
-        let _ = e.delete_credential();
+        assert!(!legacy_file(&dir).exists());
+        assert!(dir.join("accounts.json.migrated").exists());
+        let s = Settings::load(&dir);
+        assert_eq!(s.riot_client_path, r"C:\x.exe");
+        assert!(s.close_after_login && !s.launch_league);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn settings_load_from_legacy_then_own_file() {
+        let dir = temp_dir("settings");
+        fs::write(legacy_file(&dir), r#"{"accounts":[],"settings":{"login_delay_secs":7.0}}"#).unwrap();
+        assert_eq!(Settings::load(&dir).login_delay_secs, 7.0);
+        let mut s = Settings::default();
+        s.sync.repo = "me/vault".into();
+        s.save(&dir).unwrap();
+        let s = Settings::load(&dir);
+        assert_eq!(s.sync.repo, "me/vault");
+        assert_eq!(s.login_delay_secs, 3.0);
+        fs::remove_dir_all(dir).ok();
     }
 }

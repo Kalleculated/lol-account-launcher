@@ -2,13 +2,18 @@
 
 mod riot;
 mod store;
+mod sync;
+mod vault;
 
 use eframe::egui::{self, Color32, CornerRadius, FontId, Margin, RichText, Stroke, Vec2};
 use std::{
+    path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
-use store::{Account, Data};
+use store::Settings;
+use sync::{GitHubRemote, Remote, SyncError, SyncOutcome};
+use vault::{VaultAccount, VaultContents, VaultKey};
 
 // Palette
 const BG: Color32 = Color32::from_rgb(9, 14, 24);
@@ -23,6 +28,12 @@ const MUTED: Color32 = Color32::from_rgb(130, 142, 162);
 const DANGER: Color32 = Color32::from_rgb(222, 88, 88);
 
 const REGIONS: &[&str] = &["EUW", "EUNE", "NA", "KR", "BR", "LAN", "LAS", "OCE", "TR", "RU", "JP", "SEA", "TW", "VN", "ME"];
+const MIN_MASTER_LEN: usize = 8;
+const SYNC_DEBOUNCE: Duration = Duration::from_secs(2);
+const TOKEN_HELP: &str = "1. Create a private repo on GitHub (e.g. lol-vault).\n\
+2. github.com/settings/personal-access-tokens → Generate new token.\n\
+3. Repository access: Only select repositories → that repo.\n\
+4. Permissions → Contents: Read and write. Copy the token here.";
 
 #[derive(Clone, PartialEq)]
 enum Status {
@@ -30,6 +41,27 @@ enum Status {
     Busy(String),
     Ok(String),
     Err(String),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Screen {
+    /// Old accounts.json found: set a master password to move it into a vault.
+    Migrate,
+    /// Nothing yet: create a vault or connect to GitHub.
+    Welcome,
+    Create,
+    Connect,
+    Unlock,
+}
+
+#[derive(Default)]
+struct Gate {
+    password: String,
+    confirm: String,
+    remember: bool,
+    repo: String,
+    token: String,
+    error: String,
 }
 
 #[derive(Default)]
@@ -44,26 +76,101 @@ struct Form {
     error: String,
 }
 
+/// Inputs of the settings window that are not settings themselves.
+#[derive(Default)]
+struct SettingsUi {
+    repo: String,
+    token: String,
+    old_pw: String,
+    new_pw: String,
+    new_pw2: String,
+    msg: String,
+    msg_ok: bool,
+}
+
+/// The remote vault uses a different master password.
+struct Reunlock {
+    bytes: Vec<u8>,
+    password: String,
+    error: String,
+}
+
+#[derive(Clone, PartialEq)]
+enum SyncView {
+    Idle,
+    Running,
+    Err(String),
+}
+
+#[derive(Default)]
+struct SyncShared {
+    running: bool,
+    done: Option<(u64, Result<SyncOutcome, SyncError>)>,
+}
+
 struct App {
-    data: Data,
+    dir: PathBuf,
+    settings: Settings,
+    vault: VaultContents,
+    key: Option<VaultKey>,
+    screen: Option<Screen>, // None = main list
+    gate: Gate,
     search: String,
     form: Option<Form>,
     show_settings: bool,
+    settings_ui: SettingsUi,
     confirm_delete: Option<String>,
+    reunlock: Option<Reunlock>,
     status: Arc<Mutex<Status>>,
+    sync: Arc<Mutex<SyncShared>>,
+    sync_view: SyncView,
+    sync_due: Option<Instant>,
+    /// Bumped on every local change, so a finished sync knows if it is stale.
+    generation: u64,
 }
 
 impl App {
     fn new(cc: &eframe::CreationContext) -> Self {
         apply_theme(&cc.egui_ctx);
-        Self {
-            data: Data::load(),
+        let dir = store::data_dir();
+        let settings = Settings::load(&dir);
+        let mut app = Self {
+            dir,
+            settings,
+            vault: VaultContents::default(),
+            key: None,
+            screen: None,
+            gate: Gate { remember: true, ..Default::default() },
             search: String::new(),
             form: None,
             show_settings: false,
+            settings_ui: SettingsUi::default(),
             confirm_delete: None,
+            reunlock: None,
             status: Arc::new(Mutex::new(Status::Idle)),
+            sync: Arc::new(Mutex::new(SyncShared::default())),
+            sync_view: SyncView::Idle,
+            sync_due: None,
+            generation: 0,
+        };
+
+        match vault::read_file(&store::vault_file(&app.dir)) {
+            Ok(Some(bytes)) => {
+                let opened = store::remembered_key()
+                    .and_then(|k| vault::decrypt(&bytes, &k).ok().map(|c| (k, c)));
+                match opened {
+                    Some((k, c)) => app.enter(k, c),
+                    None => app.screen = Some(Screen::Unlock),
+                }
+            }
+            Ok(None) if store::legacy_account_count(&app.dir) > 0 => app.screen = Some(Screen::Migrate),
+            Ok(None) => app.screen = Some(Screen::Welcome),
+            Err(e) => {
+                app.screen = Some(Screen::Unlock);
+                app.gate.error = format!("{e:#}");
+            }
         }
+        app
     }
 
     fn status(&self) -> Status {
@@ -74,29 +181,141 @@ impl App {
         *self.status.lock().unwrap() = s;
     }
 
-    fn save(&mut self) {
-        if let Err(e) = self.data.save() {
-            self.set_status(Status::Err(format!("Save failed: {e}")));
+    /// Vault unlocked: show the list and sync right away.
+    fn enter(&mut self, key: VaultKey, contents: VaultContents) {
+        self.key = Some(key);
+        self.vault = contents;
+        self.screen = None;
+        self.gate = Gate { remember: true, ..Default::default() };
+        if self.settings.sync.enabled() {
+            self.sync_due = Some(Instant::now());
         }
     }
 
-    fn start_login(&mut self, ctx: &egui::Context, id: &str) {
-        let Some(acc) = self.data.accounts.iter_mut().find(|a| a.id == id) else { return };
-        let password = match store::get_password(&acc.id) {
-            Ok(p) => p,
-            Err(e) => return self.set_status(Status::Err(format!("{e:#}"))),
+    fn apply_remember(&self, remember: bool) {
+        let Some(key) = &self.key else { return };
+        if remember {
+            if let Err(e) = store::remember_key(key) {
+                self.set_status(Status::Err(format!("{e:#}")));
+            }
+        } else {
+            store::forget_key();
+        }
+    }
+
+    fn save_settings(&self) {
+        if let Err(e) = self.settings.save(&self.dir) {
+            self.set_status(Status::Err(format!("Saving settings failed: {e:#}")));
+        }
+    }
+
+    fn write_vault(&self) {
+        let Some(key) = &self.key else { return };
+        let res = vault::encrypt(&self.vault, key).and_then(|b| vault::write_file(&store::vault_file(&self.dir), &b));
+        if let Err(e) = res {
+            self.set_status(Status::Err(format!("Saving the vault failed: {e:#}")));
+        }
+    }
+
+    /// A local change: write the vault and schedule a push.
+    fn persist(&mut self) {
+        self.vault.normalize(store::now());
+        self.write_vault();
+        self.generation += 1;
+        if self.settings.sync.enabled() {
+            self.settings.sync.pending_push = true;
+            self.sync_due = Some(Instant::now() + SYNC_DEBOUNCE);
+        }
+        self.save_settings();
+    }
+
+    // ---------- sync ----------
+
+    fn start_sync(&mut self, ctx: &egui::Context) {
+        self.sync_due = None;
+        let Some(key) = self.key.clone() else { return };
+        if !self.settings.sync.enabled() {
+            return;
+        }
+        let mut shared = self.sync.lock().unwrap();
+        if shared.running {
+            // Try again once the running one is done.
+            self.sync_due = Some(Instant::now() + Duration::from_secs(1));
+            return;
+        }
+        let Some(token) = store::github_token() else {
+            self.sync_view = SyncView::Err("No GitHub token — add one in Settings".into());
+            return;
         };
+        shared.running = true;
+        drop(shared);
+        self.sync_view = SyncView::Running;
+
+        let cfg = self.settings.sync.clone();
+        let snapshot = self.vault.clone();
+        let generation = self.generation;
+        let shared = self.sync.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let remote = GitHubRemote::new(&cfg.repo, cfg.remote_path(), &token);
+            let res = sync::sync_once(&remote, &key, &snapshot, &cfg.last_remote_sha, cfg.pending_push, store::now());
+            let mut s = shared.lock().unwrap();
+            s.running = false;
+            s.done = Some((generation, res));
+            ctx.request_repaint();
+        });
+    }
+
+    fn poll_sync(&mut self) {
+        let Some((generation, res)) = self.sync.lock().unwrap().done.take() else { return };
+        match res {
+            Ok(out) => {
+                let now = store::now();
+                self.settings.sync.last_remote_sha = out.sha;
+                self.settings.sync.last_sync = Some(now);
+                if generation == self.generation {
+                    self.settings.sync.pending_push = false;
+                    if out.contents != self.vault {
+                        self.vault = out.contents;
+                        self.write_vault();
+                    }
+                } else {
+                    // Edited while syncing: fold the result in and push again.
+                    self.vault = vault::merge(&self.vault, &out.contents);
+                    self.vault.normalize(now);
+                    self.write_vault();
+                    self.settings.sync.pending_push = true;
+                    self.sync_due = Some(Instant::now());
+                }
+                self.sync_view = SyncView::Idle;
+                self.save_settings();
+            }
+            Err(SyncError::NeedsPassword(bytes)) => {
+                self.sync_view = SyncView::Err(SyncError::NeedsPassword(Vec::new()).to_string());
+                self.reunlock = Some(Reunlock { bytes, password: String::new(), error: String::new() });
+            }
+            Err(e) => self.sync_view = SyncView::Err(e.to_string()),
+        }
+    }
+
+    // ---------- accounts ----------
+
+    fn start_login(&mut self, ctx: &egui::Context, id: &str) {
+        let Some(acc) = self.vault.get_mut(id) else { return };
+        if acc.password.is_empty() {
+            return self.set_status(Status::Err("No password saved for this account — edit it first".into()));
+        }
         acc.last_used = Some(store::now());
         let name = acc.label.clone();
         let req = riot::LoginRequest {
             username: acc.username.clone(),
-            password,
-            client_path: self.data.settings.riot_client_path.clone(),
-            delay: Duration::from_secs_f32(self.data.settings.login_delay_secs),
-            launch_league: self.data.settings.launch_league,
+            password: acc.password.clone(),
+            client_path: self.settings.riot_client_path.clone(),
+            delay: Duration::from_secs_f32(self.settings.login_delay_secs),
+            launch_league: self.settings.launch_league,
         };
-        let close_after = self.data.settings.close_after_login;
-        self.save();
+        let close_after = self.settings.close_after_login;
+        self.persist();
 
         let status = self.status.clone();
         let ctx = ctx.clone();
@@ -140,44 +359,262 @@ impl App {
             return;
         }
         let id = f.id.clone().unwrap_or_else(store::new_id);
-        if !f.password.is_empty() {
-            if let Err(e) = store::set_password(&id, &f.password) {
-                f.error = format!("{e:#}");
-                return;
-            }
-        }
+        let existing = self.vault.get(&id).cloned();
         let label = if f.label.trim().is_empty() { f.username.trim().to_string() } else { f.label.trim().to_string() };
-        let acc = Account {
-            id: id.clone(),
+        let password = if f.password.is_empty() {
+            existing.as_ref().map(|a| a.password.clone()).unwrap_or_default()
+        } else {
+            std::mem::take(&mut f.password)
+        };
+        self.vault.upsert(VaultAccount {
+            id,
             label,
             username: f.username.trim().to_string(),
+            password,
             region: f.region.clone(),
             note: f.note.trim().to_string(),
-            last_used: None,
-        };
-        match self.data.accounts.iter_mut().find(|a| a.id == id) {
-            Some(existing) => {
-                let last = existing.last_used;
-                *existing = Account { last_used: last, ..acc };
-            }
-            None => self.data.accounts.push(acc),
-        }
+            last_used: existing.and_then(|a| a.last_used),
+            updated_at: store::now(),
+            deleted: false,
+        });
         self.form = None;
-        self.save();
+        self.persist();
     }
 
     fn delete(&mut self, id: &str) {
-        store::delete_password(id);
-        self.data.accounts.retain(|a| a.id != id);
-        self.save();
+        self.vault.delete(id, store::now());
+        self.persist();
+    }
+
+    // ---------- gate screens ----------
+
+    fn check_new_password(&mut self) -> bool {
+        let g = &mut self.gate;
+        if g.password.chars().count() < MIN_MASTER_LEN {
+            g.error = format!("Use at least {MIN_MASTER_LEN} characters");
+            return false;
+        }
+        if g.password != g.confirm {
+            g.error = "Passwords don't match".into();
+            return false;
+        }
+        true
+    }
+
+    fn submit_gate(&mut self, screen: Screen) {
+        self.gate.error.clear();
+        let remember = self.gate.remember;
+        match screen {
+            Screen::Welcome => {}
+            Screen::Migrate => {
+                if !self.check_new_password() {
+                    return;
+                }
+                let key = match VaultKey::create(&self.gate.password) {
+                    Ok(k) => k,
+                    Err(e) => return self.gate.error = format!("{e:#}"),
+                };
+                match store::migrate_legacy(&self.dir, &key, store::legacy_password) {
+                    Ok(m) => {
+                        for id in &m.migrated_ids {
+                            store::delete_legacy_password(id);
+                        }
+                        self.settings = Settings::load(&self.dir);
+                        self.enter(key, m.contents);
+                        self.apply_remember(remember);
+                        if m.missing_passwords.is_empty() {
+                            self.set_status(Status::Ok("Accounts moved into the encrypted vault".into()));
+                        } else {
+                            self.set_status(Status::Err(format!(
+                                "No saved password for: {} — edit to add one",
+                                m.missing_passwords.join(", ")
+                            )));
+                        }
+                    }
+                    Err(e) => self.gate.error = format!("{e:#}"),
+                }
+            }
+            Screen::Create => {
+                if !self.check_new_password() {
+                    return;
+                }
+                match VaultKey::create(&self.gate.password) {
+                    Ok(k) => {
+                        self.enter(k, VaultContents::default());
+                        self.apply_remember(remember);
+                        self.persist();
+                    }
+                    Err(e) => self.gate.error = format!("{e:#}"),
+                }
+            }
+            Screen::Unlock => {
+                let bytes = match vault::read_file(&store::vault_file(&self.dir)) {
+                    Ok(Some(b)) => b,
+                    Ok(None) => return self.gate.error = "Vault file is missing".into(),
+                    Err(e) => return self.gate.error = format!("{e:#}"),
+                };
+                match vault::open_with_password(&bytes, &self.gate.password) {
+                    Ok((k, c)) => {
+                        self.enter(k, c);
+                        self.apply_remember(remember);
+                    }
+                    Err(e) => self.gate.error = e.to_string(),
+                }
+            }
+            Screen::Connect => self.connect_existing(),
+        }
+    }
+
+    /// New PC: download the vault from GitHub and unlock it.
+    fn connect_existing(&mut self) {
+        let Some(repo) = sync::parse_repo(&self.gate.repo) else {
+            return self.gate.error = "Repo must look like owner/name".into();
+        };
+        if self.gate.token.trim().is_empty() {
+            return self.gate.error = "Paste your GitHub token".into();
+        }
+        let remember = self.gate.remember;
+        let remote = GitHubRemote::new(&repo, store::DEFAULT_REMOTE_PATH, &self.gate.token);
+        let (key, contents, sha, pending) = match remote.get() {
+            Ok(Some((bytes, sha))) => match vault::open_with_password(&bytes, &self.gate.password) {
+                Ok((k, c)) => (k, c, sha, false),
+                Err(e) => return self.gate.error = e.to_string(),
+            },
+            Ok(None) => {
+                // Empty repo: start a fresh vault there.
+                if !self.check_new_password() {
+                    return;
+                }
+                match VaultKey::create(&self.gate.password) {
+                    Ok(k) => (k, VaultContents::default(), String::new(), true),
+                    Err(e) => return self.gate.error = format!("{e:#}"),
+                }
+            }
+            Err(e) => return self.gate.error = e.to_string(),
+        };
+        if let Err(e) = store::set_github_token(&self.gate.token) {
+            return self.gate.error = format!("{e:#}");
+        }
+        self.settings.sync = store::SyncConfig {
+            repo,
+            path: String::new(),
+            last_remote_sha: sha,
+            pending_push: pending,
+            last_sync: Some(store::now()),
+        };
+        self.save_settings();
+        self.enter(key, contents);
+        self.apply_remember(remember);
+        self.write_vault();
+    }
+
+    fn gate_ui(&mut self, ui: &mut egui::Ui, screen: Screen) {
+        let mut submit = false;
+        let mut goto = None;
+        ui.add_space(30.0);
+        ui.vertical_centered(|ui| {
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(12))
+                .inner_margin(Margin::same(22))
+                .show(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let g = &mut self.gate;
+                    let (title, intro) = match screen {
+                        Screen::Migrate => (
+                            "Set a master password",
+                            "Your accounts and passwords will move into one encrypted vault, \
+                             which can be synced to a private GitHub repo.",
+                        ),
+                        Screen::Welcome => ("Welcome", "Create a new vault, or connect to the one you synced from another PC."),
+                        Screen::Create => ("Create vault", "Choose a master password. It can't be recovered — don't lose it."),
+                        Screen::Connect => ("Connect to GitHub", TOKEN_HELP),
+                        Screen::Unlock => ("Unlock", "Enter your master password."),
+                    };
+                    ui.label(RichText::new(title).size(18.0).color(GOLD).strong());
+                    ui.label(RichText::new(intro).color(MUTED).size(12.0));
+                    ui.add_space(8.0);
+
+                    if screen == Screen::Welcome {
+                        if ui.add(primary_button("Create new vault")).clicked() {
+                            goto = Some(Screen::Create);
+                        }
+                        if ui.add(secondary_button("Connect to GitHub vault")).clicked() {
+                            goto = Some(Screen::Connect);
+                        }
+                        return;
+                    }
+
+                    if screen == Screen::Connect {
+                        field_label(ui, "Repo (owner/name)");
+                        ui.add(text_input(&mut g.repo).hint_text("yourname/lol-vault"));
+                        field_label(ui, "GitHub token");
+                        ui.add(text_input(&mut g.token).password(true));
+                    }
+                    field_label(ui, "Master password");
+                    let pw = ui.add(text_input(&mut g.password).password(true));
+                    if screen == Screen::Unlock && !pw.has_focus() && g.password.is_empty() && g.error.is_empty() {
+                        pw.request_focus();
+                    }
+                    if matches!(screen, Screen::Migrate | Screen::Create | Screen::Connect) {
+                        field_label(
+                            ui,
+                            if screen == Screen::Connect { "Confirm (only needed for an empty repo)" } else { "Confirm" },
+                        );
+                        ui.add(text_input(&mut g.confirm).password(true));
+                    }
+                    ui.add_space(4.0);
+                    ui.checkbox(&mut g.remember, "Remember on this PC");
+                    if !g.error.is_empty() {
+                        ui.label(RichText::new(&g.error).color(DANGER));
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let label = match screen {
+                            Screen::Migrate => "Create vault",
+                            Screen::Create => "Create",
+                            Screen::Connect => "Connect",
+                            _ => "Unlock",
+                        };
+                        if ui.add(primary_button(label)).clicked() {
+                            submit = true;
+                        }
+                        if matches!(screen, Screen::Create | Screen::Connect) && ui.add(secondary_button("Back")).clicked() {
+                            goto = Some(Screen::Welcome);
+                        }
+                    });
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        submit = true;
+                    }
+                });
+        });
+        if let Some(s) = goto {
+            self.gate = Gate { remember: true, ..Default::default() };
+            self.screen = Some(s);
+        } else if submit {
+            self.submit_gate(screen);
+        }
     }
 }
 
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.poll_sync();
+        if let Some(due) = self.sync_due {
+            let now = Instant::now();
+            if due <= now {
+                self.start_sync(&ctx);
+            } else {
+                ctx.request_repaint_after(due - now);
+            }
+        }
+
         let status = self.status();
         let busy = matches!(status, Status::Busy(_));
+        let unlocked = self.screen.is_none();
 
         // Header
         egui::Panel::top("header")
@@ -188,14 +625,16 @@ impl eframe::App for App {
                         ui.label(RichText::new("ACCOUNT LAUNCHER").font(FontId::proportional(22.0)).color(GOLD).strong());
                         ui.label(RichText::new("League of Legends").color(MUTED).size(12.0));
                     });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.add(icon_button("⚙")).on_hover_text("Settings").clicked() {
-                            self.show_settings = !self.show_settings;
-                        }
-                        if ui.add(primary_button("+  Add account")).clicked() {
-                            self.form = Some(Form { region: "EUW".into(), ..Default::default() });
-                        }
-                    });
+                    if unlocked {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(icon_button("⚙")).on_hover_text("Settings").clicked() {
+                                self.show_settings = !self.show_settings;
+                            }
+                            if ui.add(primary_button("+  Add account")).clicked() {
+                                self.form = Some(Form { region: "EUW".into(), ..Default::default() });
+                            }
+                        });
+                    }
                 });
             });
 
@@ -216,11 +655,37 @@ impl eframe::App for App {
                         ui.label(RichText::new("●").color(dot));
                     }
                     ui.label(RichText::new(text).color(TEXT).size(12.5));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(format!("{} accounts", self.data.accounts.len())).color(MUTED).size(12.0));
-                    });
+                    if unlocked {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(RichText::new(format!("{} accounts", self.vault.live_count())).color(MUTED).size(12.0));
+                            if self.settings.sync.enabled() {
+                                ui.label(RichText::new("·").color(MUTED));
+                                let (text, color, tip) = match &self.sync_view {
+                                    SyncView::Running => ("Syncing…".to_string(), GOLD, String::new()),
+                                    SyncView::Err(e) => ("Sync error".to_string(), DANGER, e.clone()),
+                                    SyncView::Idle => match self.settings.sync.last_sync {
+                                        _ if self.settings.sync.pending_push => ("Not synced yet".into(), MUTED, String::new()),
+                                        Some(t) => (format!("Synced {}", ago(t)), TEAL, String::new()),
+                                        None => ("Not synced yet".into(), MUTED, String::new()),
+                                    },
+                                };
+                                let r = ui.label(RichText::new(text).color(color).size(12.0));
+                                if !tip.is_empty() {
+                                    r.on_hover_text(tip);
+                                }
+                            }
+                        });
+                    }
                 });
             });
+
+        // Gate screens replace the list until the vault is open.
+        if let Some(screen) = self.screen {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+                .show(ui, |ui| self.gate_ui(ui, screen));
+            return;
+        }
 
         // Account list
         let mut login_id = None;
@@ -236,7 +701,7 @@ impl eframe::App for App {
                 );
                 ui.add_space(14.0);
 
-                if self.data.accounts.is_empty() {
+                if self.vault.live_count() == 0 {
                     ui.add_space(60.0);
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new("No accounts yet").size(18.0).color(TEXT));
@@ -247,10 +712,9 @@ impl eframe::App for App {
                 }
 
                 let q = self.search.to_lowercase();
-                let mut accounts: Vec<&Account> = self
-                    .data
-                    .accounts
-                    .iter()
+                let mut accounts: Vec<&VaultAccount> = self
+                    .vault
+                    .live()
                     .filter(|a| {
                         q.is_empty()
                             || a.label.to_lowercase().contains(&q)
@@ -278,7 +742,7 @@ impl eframe::App for App {
             self.start_login(&ctx, &id);
         }
         if let Some(id) = edit_id {
-            if let Some(a) = self.data.accounts.iter().find(|a| a.id == id) {
+            if let Some(a) = self.vault.get(&id) {
                 self.form = Some(Form {
                     id: Some(a.id.clone()),
                     label: a.label.clone(),
@@ -293,6 +757,7 @@ impl eframe::App for App {
         self.form_window(&ctx);
         self.settings_window(&ctx);
         self.delete_window(&ctx);
+        self.reunlock_window(&ctx);
     }
 }
 
@@ -303,7 +768,7 @@ enum CardAction {
     Delete,
 }
 
-fn account_card(ui: &mut egui::Ui, acc: &Account, busy: bool) -> CardAction {
+fn account_card(ui: &mut egui::Ui, acc: &VaultAccount, busy: bool) -> CardAction {
     let mut action = CardAction::None;
     let id = ui.make_persistent_id(&acc.id);
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
@@ -436,45 +901,199 @@ impl App {
         }
         let mut open = true;
         let mut changed = false;
-        let s = &mut self.data.settings;
+        let mut action = None;
+        let sync_on = self.settings.sync.enabled();
+        let repo = self.settings.sync.repo.clone();
+        let last_sync = self.settings.sync.last_sync;
+        let remembered = store::remembered_key().is_some();
+        let dir = self.dir.clone();
+        let s = &mut self.settings;
+        let su = &mut self.settings_ui;
         egui::Window::new("Settings")
             .collapsible(false)
             .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([420.0, 0.0])
+            .fixed_size([440.0, 0.0])
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                field_label(ui, "RiotClientServices.exe (empty = auto-detect)");
-                changed |= ui
-                    .add(text_input(&mut s.riot_client_path).hint_text(r"C:\Riot Games\Riot Client\RiotClientServices.exe"))
-                    .changed();
-                field_label(ui, "Delay before typing (raise if the login screen loads slowly)");
-                changed |= ui.add(egui::Slider::new(&mut s.login_delay_secs, 0.5..=15.0).suffix(" s")).changed();
-                ui.add_space(4.0);
-                changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
-                changed |= ui.checkbox(&mut s.close_after_login, "Close launcher after login").changed();
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(format!(
-                        "Accounts: {}\nPasswords are stored in the system credential manager.",
-                        store::data_dir().display()
-                    ))
-                    .color(MUTED)
-                    .size(11.5),
-                );
+                egui::ScrollArea::vertical().max_height(520.0).show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    field_label(ui, "RiotClientServices.exe (empty = auto-detect)");
+                    changed |= ui
+                        .add(text_input(&mut s.riot_client_path).hint_text(r"C:\Riot Games\Riot Client\RiotClientServices.exe"))
+                        .changed();
+                    field_label(ui, "Delay before typing (raise if the login screen loads slowly)");
+                    changed |= ui.add(egui::Slider::new(&mut s.login_delay_secs, 0.5..=15.0).suffix(" s")).changed();
+                    ui.add_space(4.0);
+                    changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
+                    changed |= ui.checkbox(&mut s.close_after_login, "Close launcher after login").changed();
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("Cloud sync (GitHub)").color(GOLD).strong());
+                    if sync_on {
+                        let when = last_sync.map(ago).unwrap_or_else(|| "never".into());
+                        ui.label(RichText::new(format!("Synced with {repo} — last sync {when}")).color(TEXT).size(12.0));
+                        ui.horizontal(|ui| {
+                            if ui.add(secondary_button("Sync now")).clicked() {
+                                action = Some(SettingsAction::SyncNow);
+                            }
+                            if ui.add(secondary_button("Disconnect")).clicked() {
+                                action = Some(SettingsAction::Disconnect);
+                            }
+                        });
+                        field_label(ui, "Replace token (when it expires)");
+                        ui.horizontal(|ui| {
+                            let w = ui.available_width() - 100.0;
+                            ui.add_sized([w, 30.0], text_input(&mut su.token).password(true));
+                            if ui.add(secondary_button("Save")).clicked() {
+                                action = Some(SettingsAction::SaveToken);
+                            }
+                        });
+                    } else {
+                        ui.label(RichText::new(TOKEN_HELP).color(MUTED).size(11.5));
+                        field_label(ui, "Repo (owner/name)");
+                        ui.add(text_input(&mut su.repo).hint_text("yourname/lol-vault"));
+                        field_label(ui, "GitHub token");
+                        ui.add(text_input(&mut su.token).password(true));
+                        if ui.add(primary_button("Connect & sync")).clicked() {
+                            action = Some(SettingsAction::Connect);
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.label(RichText::new("Master password").color(GOLD).strong());
+                    field_label(ui, "Current");
+                    ui.add(text_input(&mut su.old_pw).password(true));
+                    field_label(ui, "New");
+                    ui.add(text_input(&mut su.new_pw).password(true));
+                    field_label(ui, "Confirm new");
+                    ui.add(text_input(&mut su.new_pw2).password(true));
+                    ui.horizontal(|ui| {
+                        if ui.add(secondary_button("Change password")).clicked() {
+                            action = Some(SettingsAction::ChangePassword);
+                        }
+                        if remembered && ui.add(secondary_button("Forget this PC")).on_hover_text("Ask for the master password on every start").clicked() {
+                            action = Some(SettingsAction::Forget);
+                        }
+                    });
+
+                    if !su.msg.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&su.msg).color(if su.msg_ok { TEAL } else { DANGER }));
+                    }
+                    ui.add_space(8.0);
+                    ui.label(RichText::new(format!("Local files: {}", dir.display())).color(MUTED).size(11.5));
+                });
             });
         if changed {
-            self.save();
+            self.save_settings();
+        }
+        if let Some(a) = action {
+            self.settings_action(a, ctx);
         }
         if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
             self.show_settings = false;
+            self.settings_ui = SettingsUi::default();
         }
+    }
+
+    fn settings_action(&mut self, action: SettingsAction, ctx: &egui::Context) {
+        let su = &mut self.settings_ui;
+        let result: Result<String, String>;
+        match action {
+            SettingsAction::SyncNow => {
+                self.start_sync(ctx);
+                return;
+            }
+            SettingsAction::Disconnect => {
+                store::delete_github_token();
+                self.settings.sync = store::SyncConfig::default();
+                self.sync_view = SyncView::Idle;
+                self.save_settings();
+                result = Ok("Disconnected. Your accounts stay on this PC.".into());
+            }
+            SettingsAction::SaveToken => {
+                if su.token.trim().is_empty() {
+                    result = Err("Paste a token first".into());
+                } else if let Err(e) = store::set_github_token(&su.token) {
+                    result = Err(format!("{e:#}"));
+                } else {
+                    su.token.clear();
+                    self.sync_due = Some(Instant::now());
+                    result = Ok("Token saved".into());
+                }
+            }
+            SettingsAction::Connect => match sync::parse_repo(&su.repo) {
+                None => result = Err("Repo must look like owner/name".into()),
+                Some(_) if su.token.trim().is_empty() => result = Err("Paste your GitHub token".into()),
+                Some(repo) => {
+                    if let Err(e) = store::set_github_token(&su.token) {
+                        result = Err(format!("{e:#}"));
+                    } else {
+                        su.token.clear();
+                        self.settings.sync = store::SyncConfig { repo, pending_push: true, ..Default::default() };
+                        self.save_settings();
+                        self.sync_due = Some(Instant::now());
+                        result = Ok("Connected — syncing…".into());
+                    }
+                }
+            },
+            SettingsAction::ChangePassword => {
+                result = self.change_password();
+            }
+            SettingsAction::Forget => {
+                store::forget_key();
+                result = Ok("This PC will ask for the master password next time".into());
+            }
+        }
+        let su = &mut self.settings_ui;
+        match result {
+            Ok(m) => {
+                su.msg = m;
+                su.msg_ok = true;
+            }
+            Err(m) => {
+                su.msg = m;
+                su.msg_ok = false;
+            }
+        }
+    }
+
+    fn change_password(&mut self) -> Result<String, String> {
+        let Some(key) = &self.key else { return Err("Vault is locked".into()) };
+        let su = &mut self.settings_ui;
+        let old_ok = VaultKey::derive(&su.old_pw, &key.kdf).map(|k| *k.key == *key.key).unwrap_or(false);
+        if !old_ok {
+            return Err("Current master password is wrong".into());
+        }
+        if su.new_pw.chars().count() < MIN_MASTER_LEN {
+            return Err(format!("Use at least {MIN_MASTER_LEN} characters"));
+        }
+        if su.new_pw != su.new_pw2 {
+            return Err("New passwords don't match".into());
+        }
+        let new_key = VaultKey::create(&su.new_pw).map_err(|e| format!("{e:#}"))?;
+        let remembered = store::remembered_key().is_some();
+        su.old_pw.clear();
+        su.new_pw.clear();
+        su.new_pw2.clear();
+        self.key = Some(new_key);
+        if remembered {
+            self.apply_remember(true);
+        }
+        self.persist();
+        Ok(if self.settings.sync.enabled() {
+            "Master password changed. Other PCs will ask for the new one on their next sync.".into()
+        } else {
+            "Master password changed".into()
+        })
     }
 
     fn delete_window(&mut self, ctx: &egui::Context) {
         let Some(id) = self.confirm_delete.clone() else { return };
-        let name = self.data.accounts.iter().find(|a| a.id == id).map(|a| a.label.clone()).unwrap_or_default();
+        let name = self.vault.get(&id).map(|a| a.label.clone()).unwrap_or_default();
         let mut decision = None;
         egui::Window::new("Delete account")
             .collapsible(false)
@@ -501,6 +1120,74 @@ impl App {
             None => {}
         }
     }
+
+    /// The vault on GitHub uses another master password (changed elsewhere,
+    /// or a different vault was already in the repo).
+    fn reunlock_window(&mut self, ctx: &egui::Context) {
+        let Some(r) = self.reunlock.as_mut() else { return };
+        let mut submit = false;
+        let mut cancel = false;
+        egui::Window::new("Master password changed")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size([360.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new(
+                        "The vault on GitHub uses a different master password. \
+                         Enter it to merge both and use that password from now on.",
+                    )
+                    .color(TEXT),
+                );
+                ui.add(text_input(&mut r.password).password(true));
+                if !r.error.is_empty() {
+                    ui.label(RichText::new(&r.error).color(DANGER));
+                }
+                ui.horizontal(|ui| {
+                    if ui.add(primary_button("Unlock")).clicked() {
+                        submit = true;
+                    }
+                    if ui.add(secondary_button("Later")).clicked() {
+                        cancel = true;
+                    }
+                });
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    submit = true;
+                }
+            });
+        if cancel {
+            self.reunlock = None;
+            return;
+        }
+        if !submit {
+            return;
+        }
+        match vault::open_with_password(&r.bytes, &r.password) {
+            Ok((key, theirs)) => {
+                self.reunlock = None;
+                let remembered = store::remembered_key().is_some();
+                self.vault = vault::merge(&self.vault, &theirs);
+                self.key = Some(key);
+                if remembered {
+                    self.apply_remember(true);
+                }
+                self.persist();
+                self.sync_due = Some(Instant::now());
+            }
+            Err(e) => r.error = e.to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum SettingsAction {
+    SyncNow,
+    Disconnect,
+    SaveToken,
+    Connect,
+    ChangePassword,
+    Forget,
 }
 
 // ---------- widgets & helpers ----------

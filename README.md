@@ -12,8 +12,17 @@ Binary: `target\release\lol-login.exe`
 
 ## How it works
 
-- Account list: `%APPDATA%\LolAccountLauncher\config\accounts.json`
-- Passwords: Windows Credential Manager (never in the JSON)
+- Accounts **and** passwords live in one encrypted vault:
+  `%APPDATA%\LolAccountLauncher\config\vault.lolvault`
+  (master password -> Argon2id -> XChaCha20-Poly1305). Settings: `settings.json` next to it.
+- "Remember on this PC" stores the derived key in Windows Credential Manager, so you
+  only type the master password once per PC.
+- Optional sync to a private GitHub repo (Settings -> Cloud sync): create a private repo
+  and a fine-grained token with access to only that repo and *Contents: Read and write*.
+  On another PC choose "Connect to GitHub vault". Each sync is a commit, so old versions
+  stay in the repo history. GitHub only ever sees the encrypted file.
+- Old installs (accounts.json + per-account Credential Manager entries) are migrated on
+  first start after you set a master password.
 - Login: closes all Riot/League processes, clears the saved "stay signed in" session,
   starts the Riot Client, waits for its window, then types username → Tab → password → Enter.
   League starts automatically afterwards (toggle in Settings).
