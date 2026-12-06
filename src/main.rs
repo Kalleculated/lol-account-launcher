@@ -1473,11 +1473,12 @@ fn own_rank<'a>(s: &'a RankStats, m: &vault::MmrEstimate) -> Option<&'a vault::R
     if m.queue == 440 { s.flex.as_ref() } else { s.solo.as_ref() }
 }
 
-/// "MMR ≈ Emerald II"
-fn mmr_title(m: &vault::MmrEstimate) -> String {
+/// "Emerald II" and its tier color
+fn mmr_title(m: &vault::MmrEstimate) -> (String, Color32) {
     let r = rank::rank_of_score(m.score);
     let t = rank::tier_name(&r.tier);
-    if r.division.is_empty() { format!("MMR ≈ {t}") } else { format!("MMR ≈ {t} {}", r.division) }
+    let title = if r.division.is_empty() { t } else { format!("{t} {}", r.division) };
+    (title, color_of_tier(&r.tier))
 }
 
 /// Some(true) when the lobby was clearly above the account's rank, Some(false) when below.
@@ -1533,7 +1534,10 @@ fn rank_tooltip(s: &RankStats) -> String {
 }
 
 fn tier_color(s: &RankStats) -> Color32 {
-    let tier = s.solo.as_ref().or(s.flex.as_ref()).map(|r| r.tier.as_str()).unwrap_or("");
+    color_of_tier(s.solo.as_ref().or(s.flex.as_ref()).map(|r| r.tier.as_str()).unwrap_or(""))
+}
+
+fn color_of_tier(tier: &str) -> Color32 {
     match tier {
         "IRON" => Color32::from_rgb(150, 140, 135),
         "BRONZE" => Color32::from_rgb(190, 130, 90),
@@ -1656,7 +1660,9 @@ fn account_card(
                                 if let Some(up) = mmr_trend(s, m) {
                                     trend_arrow(ui, up).on_hover_text(mmr_tooltip(s, m));
                                 }
-                                ui.add(egui::Label::new(RichText::new(mmr_title(m)).color(MUTED).size(12.0)).truncate())
+                                let (title, color) = mmr_title(m);
+                                ui.label(RichText::new("MMR ≈").color(MUTED).size(12.0)).on_hover_text(mmr_tooltip(s, m));
+                                ui.add(egui::Label::new(RichText::new(title).color(color).size(12.0).strong()).truncate())
                                     .on_hover_text(mmr_tooltip(s, m));
                             }
                         }
