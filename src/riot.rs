@@ -1,17 +1,15 @@
-//! Logs into the Riot Client by restarting it on a clean login screen and
-//! typing the credentials into the window (Riot's local login API is
-//! captcha-protected, so typing is the reliable route).
+//! Logs into the Riot Client by restarting it on a clean login screen, then filling the
+//! login form through UI Automation (no focus needed; see uia.rs). Typing the credentials
+//! into the focused window is the fallback. Riot's local login API is captcha-protected.
 
 #[cfg(not(windows))]
 use anyhow::Result;
-use std::time::Duration;
 
 #[allow(dead_code)]
 pub struct LoginRequest {
     pub username: String,
     pub password: String,
     pub client_path: String,
-    pub delay: Duration,
     pub launch_league: bool,
     /// Also close a running game (League of Legends.exe).
     pub close_game: bool,
@@ -138,9 +136,16 @@ mod win {
             bail!("Riot Client window did not appear (debug log: {})", Log::path().display());
         };
         log.line(format!("found: {}", describe(hwnd)));
-        sleep(req.delay);
 
+        // First try without focus or keystrokes; typing below is the fallback.
         step(&mut log, "Signing in…");
+        let outcome = crate::uia::sign_in(&|| find_riot_window().map(|h| h as _), &req.username, &req.password, Duration::from_secs(25), &mut |s| log.line(s));
+        match outcome {
+            crate::uia::Outcome::Submitted => return Ok(()),
+            crate::uia::Outcome::NotSubmitted(e) => log.line(format!("uia failed, typing instead: {e:#}")),
+        }
+
+        step(&mut log, "Signing in (typing)…");
         let mut enigo = Enigo::new(&enigo::Settings::default())?;
         // Re-find in case the client swapped its splash window for the main one.
         let hwnd = find_riot_window().unwrap_or(hwnd);

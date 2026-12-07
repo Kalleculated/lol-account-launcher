@@ -21,8 +21,6 @@ pub const DEFAULT_REMOTE_PATH: &str = "vault.lolvault";
 pub struct Settings {
     /// Optional override for RiotClientServices.exe
     pub riot_client_path: String,
-    /// Seconds to wait after the login window appears before typing
-    pub login_delay_secs: f32,
     /// Start League automatically after login
     pub launch_league: bool,
     /// Close the launcher after a successful login
@@ -44,7 +42,6 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             riot_client_path: String::new(),
-            login_delay_secs: 3.0,
             launch_league: true,
             close_after_login: false,
             check_updates: true,
@@ -356,14 +353,14 @@ mod tests {
     #[test]
     fn settings_load_from_legacy_then_own_file() {
         let dir = temp_dir("settings");
-        fs::write(legacy_file(&dir), r#"{"accounts":[],"settings":{"login_delay_secs":7.0}}"#).unwrap();
-        assert_eq!(Settings::load(&dir).login_delay_secs, 7.0);
+        fs::write(legacy_file(&dir), r#"{"accounts":[],"settings":{"login_delay_secs":7.0,"launch_league":false}}"#).unwrap();
+        assert!(!Settings::load(&dir).launch_league);
         let mut s = Settings::default();
         s.sync.repo = "me/vault".into();
         s.save(&dir).unwrap();
         let s = Settings::load(&dir);
         assert_eq!(s.sync.repo, "me/vault");
-        assert_eq!(s.login_delay_secs, 3.0);
+        assert!(s.launch_league);
         fs::remove_dir_all(dir).ok();
     }
 }

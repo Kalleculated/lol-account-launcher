@@ -7,6 +7,8 @@ mod riot;
 mod store;
 mod update;
 mod tray;
+#[cfg(windows)]
+mod uia;
 mod sync;
 mod vault;
 
@@ -375,7 +377,7 @@ impl App {
             self.show_update = true;
         }
         let Some(exe) = installed else { return };
-        match std::process::Command::new(&exe).spawn() {
+        match std::process::Command::new(&exe).arg(AFTER_UPDATE_ARG).spawn() {
             Ok(_) => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -684,7 +686,6 @@ impl App {
             username: acc.username.clone(),
             password: acc.password.clone(),
             client_path: self.settings.riot_client_path.clone(),
-            delay: Duration::from_secs_f32(self.settings.login_delay_secs),
             launch_league,
             close_game,
         };
@@ -1839,8 +1840,6 @@ impl App {
                     changed |= ui
                         .add(text_input(&mut s.riot_client_path).hint_text(r"C:\Riot Games\Riot Client\RiotClientServices.exe"))
                         .changed();
-                    field_label(ui, "Delay before typing (raise if the login screen loads slowly)");
-                    changed |= ui.add(egui::Slider::new(&mut s.login_delay_secs, 0.5..=15.0).suffix(" s")).changed();
                     ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
                     changed |= ui.checkbox(&mut s.close_after_login, "Close launcher after login").changed();
@@ -2679,7 +2678,58 @@ fn window_icon() -> Arc<egui::IconData> {
     })
 }
 
+/// Passed to the new exe after a self-update: the old instance is still closing, so wait for it.
+const AFTER_UPDATE_ARG: &str = "--after-update";
+
+/// Only one launcher per data folder: two would overwrite each other's vault and settings.
+/// Returns false (after telling the user) if another one is already running.
+#[cfg(windows)]
+fn single_instance() -> bool {
+    use std::hash::{Hash, Hasher};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
+        System::Threading::CreateMutexW,
+        UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW},
+    };
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    store::data_dir().hash(&mut h);
+    let name: Vec<u16> = format!("Local\\LolAccountLauncher-{:016x}", h.finish()).encode_utf16().chain([0]).collect();
+    let args: Vec<String> = std::env::args().collect();
+    let wait = if args.iter().any(|a| a == AFTER_UPDATE_ARG) { Duration::from_secs(20) } else { Duration::ZERO };
+    let start = Instant::now();
+    loop {
+        // The handle stays open for the life of the process; Windows frees it on exit.
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+            return true;
+        }
+        unsafe { CloseHandle(handle) };
+        if start.elapsed() >= wait {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    // Started with Windows while already open: nothing to tell.
+    if !args.iter().any(|a| a == tray::AUTOSTART_ARG) {
+        let text: Vec<u16> = "Account Launcher is already open.\n\nLook for its icon in the notification area (tray) next to the clock."
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let title: Vec<u16> = "Account Launcher".encode_utf16().chain([0]).collect();
+        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
+    }
+    false
+}
+
+#[cfg(not(windows))]
+fn single_instance() -> bool {
+    true
+}
+
 fn main() -> eframe::Result {
+    if !single_instance() {
+        return Ok(());
+    }
     // Started by "Start with Windows", or set to start minimized: go straight to the tray.
     let start_hidden =
         std::env::args().any(|a| a == tray::AUTOSTART_ARG) || Settings::load(&store::data_dir()).start_minimized;

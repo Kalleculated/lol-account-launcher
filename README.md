@@ -8,7 +8,7 @@ Grab `Account Launcher.exe` (or the zip) from the
 [latest release](https://github.com/Kalleculated/lol-account-launcher/releases/latest) — no install needed.
 The exe isn't code-signed, so Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
-Not affiliated with or endorsed by Riot Games. It types your login into the Riot Client for you;
+Not affiliated with or endorsed by Riot Games. It fills your login into the Riot Client for you;
 use at your own risk. For rank refresh, use your own Riot API key (Settings); never share it.
 
 ## Setup
@@ -97,8 +97,11 @@ Binary: `target\release\lol-login.exe`
 - Old installs (accounts.json + per-account Credential Manager entries) are migrated on
   first start after you set a master password.
 - Login: closes all Riot/League processes, clears the saved "stay signed in" session,
-  starts the Riot Client, waits for its window, then types username → Tab → password → Enter.
-  League starts automatically afterwards (toggle in Settings).
+  starts the Riot Client, waits for its login form and fills username and password through
+  Windows UI Automation, then presses Sign in. This runs in the background: the Riot window
+  doesn't need focus, so you can keep working in another window. If the form can't be filled
+  that way, the launcher falls back to focusing the window and typing
+  username → Tab → password → Enter. League starts automatically afterwards (toggle in Settings).
 
 - Switching accounts while already logged in is fine: the Riot Client and League are
   closed first and the launcher waits until they are gone. If a game is running, it asks
@@ -171,9 +174,11 @@ OpenGL.
 
 ## Tips
 
-- If the typing happens before the login screen is ready, raise the delay in Settings (gear icon).
-- Don't touch mouse/keyboard for the few seconds while it types.
+- You can use other windows while it logs in. Only if it falls back to typing (the Riot window
+  comes to the front), don't touch mouse/keyboard for the few seconds while it types.
 - Accounts with 2FA still need the code entered manually.
+- Only one launcher can be open at a time; starting it again says it's already open (look in
+  the tray).
 - Ctrl+F searches by name, username, Riot ID, region, note or rank (e.g. "gold"); Esc clears.
 - The star next to a name (shown on hover) pins the account to the top, under "Pinned".
 - The ⋯ menu on a row edits the account or copies its username, password or Riot ID. Copied passwords stay out of the
