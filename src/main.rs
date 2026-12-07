@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod icons;
+mod instance;
 mod links;
 mod rank;
 mod riot;
@@ -240,6 +241,7 @@ impl App {
         update::cleanup_old();
         let icon = window_icon();
         app.tray = tray::Tray::new(&cc.egui_ctx, icon.rgba.clone(), icon.width, icon.height);
+        instance::listen(cc.egui_ctx.clone());
         if app.tray.is_none() && start_hidden {
             // No tray to come back from: never stay invisible.
             app.window_visible = true;
@@ -377,7 +379,7 @@ impl App {
             self.show_update = true;
         }
         let Some(exe) = installed else { return };
-        match std::process::Command::new(&exe).arg(AFTER_UPDATE_ARG).spawn() {
+        match std::process::Command::new(&exe).arg(instance::AFTER_UPDATE_ARG).spawn() {
             Ok(_) => {
                 self.quitting = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1154,6 +1156,9 @@ impl eframe::App for App {
         self.poll_sync();
         self.poll_update(&ctx);
         self.handle_tray(&ctx);
+        if instance::show_requested() {
+            self.show_window(&ctx);
+        }
         if self.hide_in > 0 {
             self.hide_in -= 1;
             if self.hide_in == 0 && !self.window_visible {
@@ -2678,56 +2683,8 @@ fn window_icon() -> Arc<egui::IconData> {
     })
 }
 
-/// Passed to the new exe after a self-update: the old instance is still closing, so wait for it.
-const AFTER_UPDATE_ARG: &str = "--after-update";
-
-/// Only one launcher per data folder: two would overwrite each other's vault and settings.
-/// Returns false (after telling the user) if another one is already running.
-#[cfg(windows)]
-fn single_instance() -> bool {
-    use std::hash::{Hash, Hasher};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError},
-        System::Threading::CreateMutexW,
-        UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MessageBoxW},
-    };
-    let mut h = std::collections::hash_map::DefaultHasher::new();
-    store::data_dir().hash(&mut h);
-    let name: Vec<u16> = format!("Local\\LolAccountLauncher-{:016x}", h.finish()).encode_utf16().chain([0]).collect();
-    let args: Vec<String> = std::env::args().collect();
-    let wait = if args.iter().any(|a| a == AFTER_UPDATE_ARG) { Duration::from_secs(20) } else { Duration::ZERO };
-    let start = Instant::now();
-    loop {
-        // The handle stays open for the life of the process; Windows frees it on exit.
-        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
-        if handle.is_null() || unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
-            return true;
-        }
-        unsafe { CloseHandle(handle) };
-        if start.elapsed() >= wait {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    // Started with Windows while already open: nothing to tell.
-    if !args.iter().any(|a| a == tray::AUTOSTART_ARG) {
-        let text: Vec<u16> = "Account Launcher is already open.\n\nLook for its icon in the notification area (tray) next to the clock."
-            .encode_utf16()
-            .chain([0])
-            .collect();
-        let title: Vec<u16> = "Account Launcher".encode_utf16().chain([0]).collect();
-        unsafe { MessageBoxW(std::ptr::null_mut(), text.as_ptr(), title.as_ptr(), MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND) };
-    }
-    false
-}
-
-#[cfg(not(windows))]
-fn single_instance() -> bool {
-    true
-}
-
 fn main() -> eframe::Result {
-    if !single_instance() {
+    if !instance::acquire() {
         return Ok(());
     }
     // Started by "Start with Windows", or set to start minimized: go straight to the tray.

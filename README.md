@@ -177,8 +177,8 @@ OpenGL.
 - You can use other windows while it logs in. Only if it falls back to typing (the Riot window
   comes to the front), don't touch mouse/keyboard for the few seconds while it types.
 - Accounts with 2FA still need the code entered manually.
-- Only one launcher can be open at a time; starting it again says it's already open (look in
-  the tray).
+- Only one launcher can be open at a time; starting it again brings up the window of the one
+  that's already running (also when it sits in the tray).
 - Ctrl+F searches by name, username, Riot ID, region, note or rank (e.g. "gold"); Esc clears.
 - The star next to a name (shown on hover) pins the account to the top, under "Pinned".
 - The ⋯ menu on a row edits the account or copies its username, password or Riot ID. Copied passwords stay out of the
