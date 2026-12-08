@@ -4805,7 +4805,11 @@ fn write_demo_vault() {
     let extra: usize = std::env::var("DEMO_EXTRA").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
     const NAMES: [&str; 8] = ["Glass Cannon", "Tidecaller", "Mid Or Feed", "Ember Fox", "Night Owl", "Stonewall", "Blue Buff", "Ward Hoarder"];
     for k in 0..extra {
-        let name = format!("{} {}#EUW", NAMES[k % NAMES.len()], k / NAMES.len() + 1);
+        // A number only once the names repeat.
+        let name = match k / NAMES.len() {
+            0 => format!("{}#EUW", NAMES[k]),
+            round => format!("{} {}#EUW", NAMES[k % NAMES.len()], round + 1),
+        };
         let mut mastery = demo_champs(k % 4);
         for m in &mut mastery {
             m.points = m.points * (k as u64 % 5 + 2) / 4;

@@ -71,6 +71,7 @@ nav .btn{height:38px;padding:0 14px;font-size:14px}
 /* security */
 .split{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(28px,4vw,64px);align-items:center}
 #security{align-items:start}
+.rule{border-top:1px solid var(--line)}
 .scroll{overflow-x:auto}
 table{width:100%;border-collapse:collapse;font-size:15px}
 th,td{text-align:left;padding:14px 12px;border-bottom:1px solid var(--line);vertical-align:top}
@@ -174,10 +175,13 @@ tbody tr:hover td:first-child{color:var(--accent2)}
       <div class="grid">
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16l11-8z"/></svg><h3>One-click login</h3><p>Warded closes the old session, starts the Riot Client and fills in your login in the background, so you can keep working in another window. League starts once you're in.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><h3>Encrypted vault</h3><p>Usernames and passwords sit in one file, encrypted with your master password. Tick "Remember on this PC" and you type it once per PC.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9 2h6"/></svg><h3>Auto-lock</h3><p>The vault locks itself after a set time without keyboard or mouse input, 15 minutes by default, and whenever Windows locks. A running login finishes first.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/></svg><h3>Sync between PCs</h3><p>Keep the vault in a private GitHub repo and every change syncs on its own. GitHub only ever gets the encrypted file.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16M7 16V9m5 7V5m5 11v-5"/></svg><h3>Ranks on every card</h3><p>Solo/Duo and Flex rank, LP, win rate and the last five games, read from the League client at login or refreshed for all accounts with a Riot API key.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-5 4 3 8-8"/><path d="M15 7h5v5"/></svg><h3>LP history and decay</h3><p>A chart with tier borders, your peak and the LP won or lost in the last 7 and 30 days. Diamond and above get a countdown before decay starts.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 12l4-3"/><path d="M12 4v2M20 12h-2M6 12H4"/></svg><h3>MMR estimate</h3><p>The average current rank of the players in your last five ranked games, with an arrow when it sits a division or more above or below your rank.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 4h8v5a4 4 0 0 1-8 0z"/><path d="M8 6H5a3 3 0 0 0 3 4M16 6h3a3 3 0 0 1-3 4M12 13v4M8 20h8"/></svg><h3>Mastery across accounts</h3><p>Every champion's points added up over all your accounts, with a bar split by account and the level those points would reach together. Filter by level, search and sort.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="12" r="2.5"/><circle cx="12" cy="12" r="2.5"/><circle cx="18" cy="12" r="2.5"/><path d="M3 19h18"/></svg><h3>Top champions on cards</h3><p>Each account card shows its three most played champions by mastery, so you can tell your accounts apart at a glance. Hover one for its level and points.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M15 17h2M12 3v8m-3-3 3 3 3-3"/></svg><h3>Tray and quick login</h3><p>Log into a pinned or recent account straight from the tray menu. Warded can start with Windows and stay out of the way.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg><h3>Bulk import</h3><p>Paste a list or open a text file. Warded reads <code>user:pass</code> lines, CSV and labelled blocks, and lets you check every account before saving.</p></div>
         <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4-3 7.5-7 9-4-1.5-7-5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg><h3>Checked updates</h3><p>New versions come from this repo's releases. Warded checks the download against its published SHA-256 checksum before it swaps the exe.</p></div>
@@ -185,7 +189,19 @@ tbody tr:hover td:first-child{color:var(--accent2)}
     </div>
   </section>
 
-  <section class="band wrap split" id="security">
+  <section class="band wrap split" id="mastery">
+    <div>
+      <h2>Your mastery, all accounts together</h2>
+      <p class="lead">The trophy button adds up every champion's mastery over all your accounts. Each bar shows how much of it comes from each account, and the level is the one those points would reach on a single account.</p>
+      <p class="lead" style="margin-top:14px">By default it lists champions at level 7 or higher. Pick another level, search with Ctrl+F or sort by points, level or number of accounts.</p>
+    </div>
+    <div class="shot">
+      <div class="frame"><img src="img/mastery.png" width="998" height="758" alt="Warded's champion mastery page: total points and score for eight demo accounts, then champions with a bar split by account and a combined mastery level" loading="lazy"></div>
+      <p class="note">Demo accounts, not real players.</p>
+    </div>
+  </section>
+
+  <section class="band wrap split rule" id="security">
     <div>
       <h2>Where your data lives</h2>
       <p class="lead">Everything stays on your PC unless you turn on GitHub sync, and even then only the encrypted vault leaves it.</p>
@@ -257,7 +273,7 @@ tbody tr:hover td:first-child{color:var(--accent2)}
 {
   // Fade sections up as they scroll in, a little staggered within each group.
   if ("IntersectionObserver" in window && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
-    const items = document.querySelectorAll("main h2, main h2 + .lead, .feat, .steps li, .faq > div, #security .scroll, #start .shot");
+    const items = document.querySelectorAll("main h2, main h2 + .lead, .feat, .steps li, .faq > div, #security .scroll, #mastery .shot, #start .shot");
     const seen = new IntersectionObserver(entries => {
       for (const e of entries) if (e.isIntersecting) { e.target.classList.add("in"); seen.unobserve(e.target); }
     }, { rootMargin: "0px 0px -8% 0px" });
