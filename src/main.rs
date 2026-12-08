@@ -183,7 +183,9 @@ struct App {
     screen: Option<Screen>, // None = main list
     gate: Gate,
     search: String,
+    /// The add/edit panel. It stays Some while sliding out, after `form_open` goes false.
     form: Option<Form>,
+    form_open: bool,
     show_settings: bool,
     settings_ui: SettingsUi,
     confirm_delete: Option<String>,
@@ -231,6 +233,7 @@ impl App {
             gate: Gate { remember: true, ..Default::default() },
             search: String::new(),
             form: None,
+            form_open: false,
             show_settings: false,
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
@@ -486,6 +489,7 @@ impl App {
         self.vault = VaultContents::default();
         self.generation += 1;
         self.form = None;
+        self.form_open = false;
         self.reunlock = None;
         self.confirm_delete = None;
         self.confirm_switch = None;
@@ -973,7 +977,7 @@ impl App {
             riot_id,
             stats,
         });
-        self.form = None;
+        self.form_open = false;
         self.persist();
     }
 
@@ -1297,11 +1301,12 @@ impl eframe::App for App {
                             );
                             ui.add_space(8.0);
                             if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
-                                if self.show_settings && self.form.is_none() {
+                                if self.show_settings {
                                     self.show_settings = false;
                                     self.settings_ui = SettingsUi::default();
                                 } else {
                                     self.form = None;
+                                    self.form_open = false;
                                     self.show_settings = true;
                                 }
                             }
@@ -1341,6 +1346,7 @@ impl eframe::App for App {
                             ui.add_space(4.0);
                             if accent_button(ui, Glyph::Plus, "Add account", true).clicked() {
                                 self.form = Some(Form { region: "EUW".into(), ..Default::default() });
+                                self.form_open = true;
                                 self.show_settings = false;
                                 self.settings_ui = SettingsUi::default();
                             }
@@ -1396,18 +1402,21 @@ impl eframe::App for App {
             return;
         }
 
-        // Settings and the account form are pages in place of the list.
-        if self.form.is_some() || self.show_settings {
+        // Settings is a page in place of the list.
+        if self.show_settings {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
-                .show(ui, |ui| if self.form.is_some() { self.form_page(ui) } else { self.settings_page(ui) });
+                .show(ui, |ui| self.settings_page(ui));
             self.dialogs(&ctx);
             return;
         }
 
         // Account list
         let mut card_action = None;
-        egui::CentralPanel::default()
+        // The card being edited, kept bright while the rest of the list is dimmed.
+        let editing = self.form.as_ref().and_then(|f| f.id.clone());
+        let mut editing_rect = None;
+        let list_area = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
                 let mut sort = self.settings.sort;
@@ -1479,17 +1488,25 @@ impl eframe::App for App {
                                 ui.spacing_mut().item_spacing.y = 6.0;
                                 for acc in list {
                                     let expanded = self.settings.expanded.contains(&acc.id);
-                                    let a = account_card(
-                                        ui,
-                                        acc,
-                                        busy,
-                                        self.settings.launch_league,
-                                        self.settings.show_mmr,
-                                        &self.settings.links,
-                                        expanded,
-                                        self.settings.click_to_expand,
-                                        &mut self.icons,
-                                    );
+                                    let selected = editing.as_deref() == Some(acc.id.as_str());
+                                    let card = ui.scope(|ui| {
+                                        account_card(
+                                            ui,
+                                            acc,
+                                            busy,
+                                            self.settings.launch_league,
+                                            self.settings.show_mmr,
+                                            &self.settings.links,
+                                            expanded,
+                                            selected,
+                                            self.settings.click_to_expand,
+                                            &mut self.icons,
+                                        )
+                                    });
+                                    let a = card.inner;
+                                    if selected {
+                                        editing_rect = Some(card.response.rect.intersect(ui.clip_rect()));
+                                    }
                                     if !matches!(a, CardAction::None) {
                                         card_action = Some((acc.id.clone(), a));
                                     }
@@ -1512,6 +1529,7 @@ impl eframe::App for App {
                         note: a.note.clone(),
                         ..Default::default()
                     });
+                    self.form_open = true;
                 }
             }
             Some((id, CardAction::Delete)) => self.confirm_delete = Some(id),
@@ -1530,6 +1548,7 @@ impl eframe::App for App {
             Some((_, CardAction::None)) | None => {}
         }
 
+        self.form_drawer(&ctx, list_area.response.rect, editing_rect);
         self.dialogs(&ctx);
     }
 }
@@ -1912,6 +1931,7 @@ fn account_card(
     show_mmr: bool,
     links: &links::LinkSettings,
     expanded: bool,
+    selected: bool,
     click_to_expand: bool,
     icons: &mut icons::Icons,
 ) -> CardAction {
@@ -1933,7 +1953,11 @@ fn account_card(
 
     let resp = egui::Frame::new()
         .fill(if hovered { CARD_HOVER } else { CARD })
-        .stroke(Stroke::new(1.0, if expanded { ACCENT.gamma_multiply(0.35) } else { BORDER }))
+        .stroke(if selected {
+            Stroke::new(1.5, ACCENT)
+        } else {
+            Stroke::new(1.0, if expanded { ACCENT.gamma_multiply(0.35) } else { BORDER })
+        })
         .corner_radius(CornerRadius::same(10))
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
@@ -2426,74 +2450,129 @@ fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Ic
 }
 
 impl App {
-    /// Add or edit an account, as a page in place of the account list.
-    fn form_page(&mut self, ui: &mut egui::Ui) {
+    /// Add or edit an account in a panel that slides in from the right over the
+    /// list. The list stays in view, dimmed, except the card being edited; a
+    /// click on it, Esc, Cancel or the X slides the panel out again.
+    fn form_drawer(&mut self, ctx: &egui::Context, area: egui::Rect, cut: Option<egui::Rect>) {
+        if self.form.is_none() {
+            return;
+        }
+        let t = ctx.animate_bool_with_time(egui::Id::unique("form-drawer-t"), self.form_open, 0.18);
+        if !self.form_open && t == 0.0 {
+            self.form = None;
+            return;
+        }
+        let ease = egui::emath::easing::cubic_out(t);
+        let w = if area.width() < 560.0 { area.width() } else { 400.0 };
+        let panel = egui::Rect::from_min_size(egui::pos2(area.right() - w * ease, area.top()), Vec2::new(w, area.height()));
+        let mut close = false;
+        // Checked before the panel draws: Esc or Enter that closes a dropdown in it must not
+        // also close the panel or save.
+        let popup_open = egui::Popup::is_any_open(ctx);
+
+        egui::Area::new(egui::Id::unique("form-drawer"))
+            .order(egui::Order::Middle)
+            .fixed_pos(area.min)
+            .show(ctx, |ui| {
+                ui.set_clip_rect(area);
+                // Dim the list around the edited card.
+                let shade = Color32::from_black_alpha((130.0 * ease) as u8);
+                let p = ui.painter();
+                match cut.filter(|c| c.is_positive()) {
+                    Some(c) => {
+                        p.rect_filled(egui::Rect::from_min_max(area.min, egui::pos2(area.right(), c.top())), 0.0, shade);
+                        p.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), c.bottom()), area.max), 0.0, shade);
+                        p.rect_filled(egui::Rect::from_min_max(egui::pos2(area.left(), c.top()), egui::pos2(c.left(), c.bottom())), 0.0, shade);
+                        p.rect_filled(egui::Rect::from_min_max(egui::pos2(c.right(), c.top()), egui::pos2(area.right(), c.bottom())), 0.0, shade);
+                    }
+                    None => {
+                        p.rect_filled(area, 0.0, shade);
+                    }
+                }
+                let outside = egui::Rect::from_min_max(area.min, egui::pos2(panel.left(), area.bottom()));
+                if ui.allocate_rect(outside, egui::Sense::click()).clicked() {
+                    close = true;
+                }
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(panel), |ui| {
+                    egui::Frame::new()
+                        .fill(PANEL)
+                        .shadow(egui::Shadow { offset: [-6, 0], blur: 28, spread: 0, color: Color32::from_black_alpha(150) })
+                        .inner_margin(Margin::same(18))
+                        .show(ui, |ui| {
+                            ui.set_min_size(panel.size() - Vec2::splat(36.0));
+                            ui.set_max_width(panel.width() - 36.0);
+                            close |= self.form_fields(ui, popup_open);
+                        });
+                    ui.painter().vline(panel.left(), panel.y_range(), Stroke::new(1.0, BORDER));
+                });
+            });
+
+        if self.form_open && (close || (!popup_open && ctx.input(|i| i.key_pressed(egui::Key::Escape)))) {
+            self.form_open = false;
+        }
+    }
+
+    /// The fields of the add/edit panel. Returns true when it should close.
+    fn form_fields(&mut self, ui: &mut egui::Ui, popup_open: bool) -> bool {
         let ctx = ui.ctx().clone();
-        let Some(form) = self.form.as_mut() else { return };
+        let open = self.form_open;
+        let Some(form) = self.form.as_mut() else { return false };
         let editing = form.id.is_some();
         let mut save = false;
-        let mut cancel = page_title(ui, if editing { "Edit account" } else { "Add account" });
+        let mut cancel = window_header(ui, if editing { "Edit account" } else { "Add account" });
+        ui.add_space(6.0);
 
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_width(ui.available_width().min(480.0));
-            egui::Frame::new()
-                .fill(PANEL)
-                .stroke(Stroke::new(1.0, BORDER))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::same(16))
-                .show(ui, |ui| {
-                    ui.set_width(ui.available_width());
-                    ui.spacing_mut().item_spacing.y = 6.0;
-                    field_label(ui, "Riot ID (shown as the name — filled in after the first login if empty)");
-                    ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
-                    field_label(ui, "Username");
-                    ui.add(text_input(&mut form.username));
-                    field_label(ui, if editing { "Password (leave empty to keep)" } else { "Password" });
-                    ui.horizontal(|ui| {
-                        let w = ui.available_width() - 40.0;
-                        ui.add_sized([w, 30.0], text_input(&mut form.password).password(!form.show_password));
-                        let tip = if form.show_password { "Hide password" } else { "Show password" };
-                        if glyph_button(ui, if form.show_password { Glyph::EyeOff } else { Glyph::Eye }, tip).clicked() {
-                            form.show_password = !form.show_password;
-                        }
-                    });
-                    field_label(ui, "Region");
-                    egui::ComboBox::from_id_salt("region")
-                        .width(ui.available_width())
-                        .selected_text(if form.region.is_empty() { "—" } else { &form.region })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut form.region, String::new(), "—");
-                            for r in REGIONS {
-                                ui.selectable_value(&mut form.region, r.to_string(), *r);
-                            }
-                        });
-                    field_label(ui, "Note");
-                    ui.add(text_input(&mut form.note).hint_text("optional, e.g. Main, Smurf…"));
-
-                    if !form.error.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&form.error).color(DANGER));
+        egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            field_label(ui, "Riot ID (shown as the name — filled in after the first login if empty)");
+            ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
+            field_label(ui, "Username");
+            ui.add(text_input(&mut form.username));
+            field_label(ui, if editing { "Password (leave empty to keep)" } else { "Password" });
+            ui.horizontal(|ui| {
+                let w = ui.available_width() - 40.0;
+                ui.add_sized([w, 30.0], text_input(&mut form.password).password(!form.show_password));
+                let tip = if form.show_password { "Hide password" } else { "Show password" };
+                if glyph_button(ui, if form.show_password { Glyph::EyeOff } else { Glyph::Eye }, tip).clicked() {
+                    form.show_password = !form.show_password;
+                }
+            });
+            field_label(ui, "Region");
+            egui::ComboBox::from_id_salt("region")
+                .width(ui.available_width())
+                .selected_text(if form.region.is_empty() { "—" } else { &form.region })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut form.region, String::new(), "—");
+                    for r in REGIONS {
+                        ui.selectable_value(&mut form.region, r.to_string(), *r);
                     }
-                    ui.add_space(10.0);
-                    ui.horizontal(|ui| {
-                        if ui.add(primary_button("Save")).clicked() {
-                            save = true;
-                        }
-                        if ui.add(secondary_button("Cancel")).clicked() {
-                            cancel = true;
-                        }
-                    });
                 });
+            field_label(ui, "Note");
+            ui.add(text_input(&mut form.note).hint_text("optional, e.g. Main, Smurf…"));
+
+            if !form.error.is_empty() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(&form.error).color(DANGER));
+            }
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                if ui.add(primary_button("Save")).clicked() {
+                    save = true;
+                }
+                if ui.add(secondary_button("Cancel")).clicked() {
+                    cancel = true;
+                }
+            });
         });
-        if !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+        if !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             save = true;
         }
-
-        if save {
+        // While sliding out the panel only shows, it doesn't act.
+        if save && open {
             self.save_form();
-        } else if cancel || esc_pressed(&ctx) {
-            self.form = None;
         }
+        cancel
     }
 
     /// Settings as a page in place of the account list. Wide windows get a
