@@ -1300,7 +1300,14 @@ impl App {
     fn gate_ui(&mut self, ui: &mut egui::Ui, screen: Screen) {
         let mut submit = false;
         let mut goto = None;
-        ui.add_space(30.0);
+        // The lock screen gets the large logo when there is room for it.
+        if screen == Screen::Unlock && ui.available_height() > 420.0 {
+            ui.add_space(4.0);
+            lock_brand(ui);
+            ui.add_space(18.0);
+        } else {
+            ui.add_space(30.0);
+        }
         ui.vertical_centered(|ui| {
             egui::Frame::new()
                 .fill(PANEL)
@@ -1969,50 +1976,128 @@ fn mmr_trend(s: &RankStats, m: &vault::MmrEstimate) -> Option<bool> {
 /// Header size of the logo, in points (height).
 const LOGO: f32 = 38.0;
 
-/// Header logo (assets/logo.png, recolored to the accent), then "Warded" with an
-/// underline that fades out to the right.
+/// Header logo (assets/logo.png, recolored to the accent), a hairline, then
+/// "WARDED" in spaced capitals over "ACCOUNT VAULT", spread to end where the
+/// name ends.
 fn brand(ui: &mut egui::Ui) {
     use egui::epaint::Mesh;
-    use egui::{Shape, pos2};
-    let id = egui::Id::unique("brand-logo");
-    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
-        let opts = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
-        let tex = ui.ctx().load_texture("brand-logo", logo_image(), opts);
-        ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
-        tex
-    });
+    use egui::{Shape, pos2, vec2};
+    let tex = logo_texture(ui.ctx());
     let size = tex.resolution_vec2() * (LOGO / tex.resolution_vec2().y);
     ui.add(egui::Image::new((tex.id(), size)));
 
-    ui.add_space(5.0);
-    // Letters fade from pale lavender into the accent, like the ward's glow.
+    let gap = 11.0 - ui.spacing().item_spacing.x;
+    ui.add_space(gap);
+    let (line, _) = ui.allocate_exact_size(vec2(1.0, 30.0), egui::Sense::hover());
+    let mut m = Mesh::default();
+    let mid = Color32::from_rgb(58, 61, 88);
+    for (y, c) in [(line.top(), Color32::TRANSPARENT), (line.center().y, mid), (line.bottom(), Color32::TRANSPARENT)] {
+        m.colored_vertex(pos2(line.left(), y), c);
+        m.colored_vertex(pos2(line.right(), y), c);
+    }
+    for i in [0, 2] {
+        m.add_triangle(i, i + 1, i + 2);
+        m.add_triangle(i + 1, i + 3, i + 2);
+    }
+    ui.painter().add(Shape::mesh(m));
+    ui.add_space(gap);
+
+    let painter = ui.painter();
+    let name = painter.layout_job(gradient_text("WARDED", 15.0, 5.0));
+    let tag_font = FontId::new(8.5, bold_family());
+    let tag_h = painter.layout_no_wrap("A".into(), tag_font.clone(), MUTED).size().y;
+    const SPACE: f32 = 3.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(name.size().x, name.size().y + SPACE + tag_h), egui::Sense::hover());
+    let tag_top = rect.top() + name.size().y + SPACE;
+    let painter = ui.painter();
+    painter.galley(rect.min, name, TEXT);
+    spread_text(painter, pos2(rect.left(), tag_top), rect.width(), "ACCOUNT VAULT", tag_font, MUTED);
+}
+
+/// `text` on one line from `left`, its letters spaced evenly so it is exactly
+/// `width` wide.
+fn spread_text(painter: &egui::Painter, left: egui::Pos2, width: f32, text: &str, font: FontId, color: Color32) {
+    let glyphs: Vec<_> = text.chars().map(|c| painter.layout_no_wrap(c.to_string(), font.clone(), color)).collect();
+    let used: f32 = glyphs.iter().map(|g| g.size().x).sum();
+    let gap = (width - used) / (glyphs.len().max(2) - 1) as f32;
+    let mut x = left.x;
+    for g in glyphs {
+        let w = g.size().x;
+        painter.galley(egui::pos2(x, left.y), g, color);
+        x += w + gap;
+    }
+}
+
+/// The logo as a texture, made once and kept in egui's memory.
+fn logo_texture(ctx: &egui::Context) -> egui::TextureHandle {
+    let id = egui::Id::unique("brand-logo");
+    ctx.data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let opts = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        let tex = ctx.load_texture("brand-logo", logo_image(), opts);
+        ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    })
+}
+
+/// `word` in the brand font, its letters fading from pale lavender into the
+/// accent, like the ward's glow, with `spacing` points between letters.
+fn gradient_text(word: &str, size: f32, spacing: f32) -> egui::text::LayoutJob {
     const FROM: [f32; 3] = [240.0, 238.0, 255.0];
     const TO: [f32; 3] = [118.0, 108.0, 250.0];
-    let to = TO;
-    let word = "Warded";
     let n = word.chars().count().max(2) as f32 - 1.0;
     let mut job = egui::text::LayoutJob::default();
     for (i, ch) in word.chars().enumerate() {
         let t = i as f32 / n;
-        let c = |k: usize| (FROM[k] + (to[k] - FROM[k]) * t).round() as u8;
+        let c = |k: usize| (FROM[k] + (TO[k] - FROM[k]) * t).round() as u8;
         let format = egui::TextFormat {
-            font_id: FontId::new(19.0, bold_family()),
+            font_id: FontId::new(size, bold_family()),
             color: Color32::from_rgb(c(0), c(1), c(2)),
-            extra_letter_spacing: 0.8,
             ..Default::default()
         };
-        job.append(&ch.to_string(), 0.0, format);
+        // One section per letter, so the spacing goes in as leading space:
+        // egui adds `extra_letter_spacing` only inside a section.
+        job.append(&ch.to_string(), if i == 0 { 0.0 } else { spacing }, format);
     }
-    let text = ui.add(egui::Label::new(job).selectable(false));
-    let (left, right, y) = (text.rect.left(), text.rect.right() + 18.0, text.rect.bottom() + 1.0);
-    let mut m = Mesh::default();
-    for (x, c) in [(left, ACCENT), (right, Color32::TRANSPARENT)] {
-        m.colored_vertex(pos2(x, y), c);
-        m.colored_vertex(pos2(x, y + 2.0), c);
-    }
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(1, 3, 2);
-    ui.painter().add(Shape::mesh(m));
+    job
+}
+
+/// The lock screen's centered logo: a larger icon on a soft accent glow, then
+/// "WARDED" in spaced capitals and the tagline.
+fn lock_brand(ui: &mut egui::Ui) {
+    use egui::epaint::Mesh;
+    use egui::{Shape, pos2, vec2};
+    const ICON: f32 = 76.0;
+    const GLOW: f32 = 62.0;
+    ui.vertical_centered(|ui| {
+        let tex = logo_texture(ui.ctx());
+        let size = tex.resolution_vec2() * (ICON / tex.resolution_vec2().y);
+        let (rect, _) = ui.allocate_exact_size(vec2(GLOW * 2.0, ICON + 8.0), egui::Sense::hover());
+        let icon = egui::Rect::from_center_size(pos2(rect.center().x, rect.top() + 4.0 + ICON / 2.0), size);
+        // The glow centers on the disc, which is the top of the logo above its pointer.
+        let center = pos2(icon.center().x, icon.top() + size.x / 2.0);
+        let mut m = Mesh::default();
+        m.colored_vertex(center, Color32::from_rgba_unmultiplied(139, 140, 248, 70));
+        const STEPS: u32 = 48;
+        for i in 0..STEPS {
+            let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+            m.colored_vertex(center + GLOW * vec2(a.cos(), a.sin()), Color32::TRANSPARENT);
+            m.add_triangle(0, 1 + i, 1 + (i + 1) % STEPS);
+        }
+        let painter = ui.painter();
+        painter.add(Shape::mesh(m));
+        egui::Image::new((tex.id(), size)).paint_at(ui, icon);
+
+        ui.add_space(6.0);
+        ui.add(egui::Label::new(gradient_text("WARDED", 20.0, 7.0)).selectable(false));
+        ui.add_space(2.0);
+        let mut tag = egui::text::LayoutJob::default();
+        tag.append(
+            "ACCOUNT VAULT",
+            0.0,
+            egui::TextFormat { font_id: FontId::proportional(11.0), color: MUTED, extra_letter_spacing: 3.6, ..Default::default() },
+        );
+        ui.add(egui::Label::new(tag).selectable(false));
+    });
 }
 
 fn logo_image() -> egui::ColorImage {
