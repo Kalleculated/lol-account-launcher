@@ -77,7 +77,8 @@ the token.
 
 Without a key, rank, LP and level update each time you log in with "Start League after login"
 turned on. With a key, the refresh button in the header updates every account that has a Riot ID.
-Warded also refreshes on start if the last refresh is more than 30 minutes old.
+While it runs, the button turns into a ring that fills as accounts finish; hover over it to see
+which account it's on. Warded also refreshes on start if the last refresh is more than 30 minutes old.
 
 1. Go to [developer.riotgames.com](https://developer.riotgames.com), click **Login** and sign in
    with any Riot account. Accept the developer terms the first time.

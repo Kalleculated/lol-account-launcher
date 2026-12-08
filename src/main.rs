@@ -190,7 +190,19 @@ struct RankResult {
 struct RankShared {
     /// An API refresh is running.
     refreshing: bool,
+    /// Accounts the running refresh has finished, out of `total`.
+    done: usize,
+    total: usize,
+    /// The account the running refresh is on.
+    current: String,
     results: Vec<RankResult>,
+}
+
+/// Where a running API refresh stands, for the top bar.
+struct RefreshProgress {
+    done: usize,
+    total: usize,
+    current: String,
 }
 
 /// The remote vault uses a different master password.
@@ -892,6 +904,7 @@ impl App {
                 return;
             }
             r.refreshing = true;
+            (r.done, r.total, r.current) = (0, jobs.len(), String::new());
         }
         let ranks = self.ranks.clone();
         let show_mmr = self.settings.show_mmr;
@@ -899,6 +912,8 @@ impl App {
         std::thread::spawn(move || {
             let api = rank::Api::new(&key);
             for (id, region, riot_id, puuid, mut mmr, mut form) in jobs {
+                ranks.lock().unwrap().current = riot_id.clone();
+                ctx.request_repaint();
                 let mut res = api.stats(&region, &riot_id, &puuid, store::now());
                 if res.is_err() && !puuid.is_empty() {
                     // Cached id may be stale (region changed): look it up again.
@@ -937,7 +952,11 @@ impl App {
                 for e in [form_err, mmr_err].into_iter().flatten() {
                     ranks.lock().unwrap().results.push(RankResult { id: id.clone(), riot_id: None, stats: Err(e) });
                 }
-                ranks.lock().unwrap().results.push(RankResult { id, riot_id: None, stats });
+                {
+                    let mut r = ranks.lock().unwrap();
+                    r.results.push(RankResult { id, riot_id: None, stats });
+                    r.done += 1;
+                }
                 ctx.request_repaint();
                 if fatal {
                     break;
@@ -1496,7 +1515,10 @@ impl eframe::App for App {
                 }
             }
         }
-        let refreshing = self.ranks.lock().unwrap().refreshing;
+        let refreshing = {
+            let r = self.ranks.lock().unwrap();
+            r.refreshing.then(|| RefreshProgress { done: r.done, total: r.total, current: r.current.clone() })
+        };
 
         let status = self.status();
         let busy = matches!(status, Status::Busy(_));
@@ -1583,8 +1605,8 @@ impl eframe::App for App {
                                 }
                             }
                             if self.has_riot_key {
-                                if refreshing {
-                                    ui.add_sized([30.0, 30.0], egui::Spinner::new().size(14.0).color(ACCENT));
+                                if let Some(p) = &refreshing {
+                                    refresh_progress(ui, p);
                                 } else if glyph_button(ui, Glyph::Refresh, "Refresh ranks").clicked() {
                                     self.refresh_ranks(&ctx);
                                 }
@@ -4409,6 +4431,44 @@ fn site_button(ui: &mut egui::Ui, icons: &mut icons::Icons, site: links::Site) -
         }
     }
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+/// The refresh button while a refresh runs: a ring that fills as accounts finish, with a
+/// short segment circling the rest so a slow account still shows it's working.
+fn refresh_progress(ui: &mut egui::Ui, p: &RefreshProgress) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), egui::Sense::hover());
+    let painter = ui.painter();
+    let c = rect.center();
+    let r = 8.0;
+    let arc = |from: f32, to: f32, stroke: Stroke| {
+        // Angles in turns, 0 at the top, clockwise.
+        let steps = ((to - from) * 64.0).ceil().max(2.0) as usize;
+        let pts: Vec<egui::Pos2> = (0..=steps)
+            .map(|k| {
+                let a = (from + (to - from) * k as f32 / steps as f32) * std::f32::consts::TAU;
+                c + Vec2::new(a.sin(), -a.cos()) * r
+            })
+            .collect();
+        painter.add(egui::Shape::line(pts, stroke));
+    };
+    painter.circle_stroke(c, r, Stroke::new(2.5, BORDER));
+    let frac = if p.total == 0 { 0.0 } else { (p.done as f32 / p.total as f32).min(1.0) };
+    if frac > 0.0 {
+        arc(0.0, frac, Stroke::new(2.5, ACCENT));
+    }
+    if frac < 1.0 {
+        // The segment runs round the part still to do.
+        let t = (ui.input(|i| i.time) as f32 * 0.6).fract();
+        let len = (1.0 - frac).min(0.18);
+        let start = frac + (1.0 - frac - len) * (0.5 - 0.5 * (t * std::f32::consts::TAU).cos());
+        arc(start, start + len, Stroke::new(2.5, ACCENT.gamma_multiply(0.45)));
+    }
+    ui.ctx().request_repaint();
+    let tip = match (p.done < p.total, p.current.is_empty()) {
+        (true, false) => format!("Refreshing ranks: {} of {}, now {}", p.done + 1, p.total, p.current),
+        _ => format!("Refreshing ranks: {} of {} done", p.done, p.total),
+    };
+    resp.on_hover_text(tip);
 }
 
 fn glyph_button(ui: &mut egui::Ui, g: Glyph, tip: &str) -> egui::Response {
