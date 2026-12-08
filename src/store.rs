@@ -62,6 +62,8 @@ pub struct Settings {
     pub links: crate::links::LinkSettings,
     /// Order of the account list.
     pub sort: SortBy,
+    /// A click anywhere on a card (outside its buttons) folds it out or in.
+    pub click_to_expand: bool,
     /// Ids of the accounts whose card is folded out.
     pub expanded: Vec<String>,
 }
@@ -79,6 +81,7 @@ impl Default for Settings {
             sync: SyncConfig::default(),
             links: Default::default(),
             sort: SortBy::default(),
+            click_to_expand: true,
             expanded: Vec::new(),
         }
     }

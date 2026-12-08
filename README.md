@@ -135,9 +135,11 @@ Binary: `target\release\lol-login.exe`
   details always show the days banked. A newer Solo/Duo game seen with the Riot API adds one
   game's days (Diamond 7, max 28; Master+ 1, max 14). For lower tiers the details say they
   can't decay.
-- Details: the arrow at the right of a card folds out Solo/Duo and Flex (rank, wins/losses,
-  decay, MMR estimate), the LP chart, the recent Solo/Duo games (champion, result, K/D/A, CS
-  per minute, length) and the account's note. Open cards stay open after a restart.
+- Details: a click on a card (outside its buttons) or the arrow at its right folds out Solo/Duo
+  and Flex (rank, wins/losses, decay, MMR estimate), the LP chart, the recent Solo/Duo games
+  (champion, result, K/D/A, CS per minute, length) and the account's note. Open cards stay open
+  after a restart. To fold cards with the arrow only, turn off Settings → **Click a card to show
+  its details**.
 - LP history: each rank update (League client at login, or Riot API refresh) records the
   Solo/Duo rank when it changed. The details show it as a chart with tier borders, the peak rank and the LP
   gained or lost in the last 7 and 30 days. Riot doesn't publish past LP, so the chart starts

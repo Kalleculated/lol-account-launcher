@@ -1432,7 +1432,17 @@ impl eframe::App for App {
                                 ui.spacing_mut().item_spacing.y = 6.0;
                                 for acc in list {
                                     let expanded = self.settings.expanded.contains(&acc.id);
-                                    let a = account_card(ui, acc, busy, self.settings.launch_league, self.settings.show_mmr, &self.settings.links, expanded, &mut self.icons);
+                                    let a = account_card(
+                                        ui,
+                                        acc,
+                                        busy,
+                                        self.settings.launch_league,
+                                        self.settings.show_mmr,
+                                        &self.settings.links,
+                                        expanded,
+                                        self.settings.click_to_expand,
+                                        &mut self.icons,
+                                    );
                                     if !matches!(a, CardAction::None) {
                                         card_action = Some((acc.id.clone(), a));
                                     }
@@ -1742,11 +1752,24 @@ fn account_card(
     show_mmr: bool,
     links: &links::LinkSettings,
     expanded: bool,
+    click_to_expand: bool,
     icons: &mut icons::Icons,
 ) -> CardAction {
     let mut action = CardAction::None;
     let id = ui.make_persistent_id(&acc.id);
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+
+    // Click-to-fold: a click area over the card's top part, from last frame's layout. It goes in
+    // before the card's own widgets, so those sit on top and keep their clicks (Play, ⋯, links).
+    let head_id = id.with("head");
+    if click_to_expand {
+        if let Some(head) = ui.ctx().data(|d| d.get_temp::<egui::Rect>(head_id)) {
+            if ui.interact(head, head_id, egui::Sense::click()).clicked() {
+                action = CardAction::Toggle;
+            }
+        }
+    }
+    let mut head_bottom = f32::NAN;
 
     let resp = egui::Frame::new()
         .fill(if hovered { CARD_HOVER } else { CARD })
@@ -1755,7 +1778,11 @@ fn account_card(
         .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            head_bottom = ui.horizontal(|ui| {
+                if click_to_expand {
+                    // Selectable text would take the click for selecting instead.
+                    ui.style_mut().interaction.selectable_labels = false;
+                }
                 // Avatar: equipped summoner icon (letter while loading/unknown), level below.
                 let name = acc.display_name();
                 let ctx = ui.ctx().clone();
@@ -1922,7 +1949,10 @@ fn account_card(
                         }
                     }
                 });
-            });
+            })
+            .response
+            .rect
+            .bottom();
             if expanded {
                 account_details(ui, acc, show_mmr, icons);
             }
@@ -1932,6 +1962,12 @@ fn account_card(
     // Hover only — no click sense on the row, so it can't swallow button clicks.
     let now_hovered = ui.rect_contains_pointer(resp.rect);
     ui.ctx().data_mut(|d| d.insert_temp(id, now_hovered));
+    if click_to_expand {
+        // Only the top part folds: clicks in the open details (chart, games) do nothing.
+        let bottom = if expanded { head_bottom + 6.0 } else { resp.rect.bottom() };
+        let head = egui::Rect::from_min_max(resp.rect.min, egui::pos2(resp.rect.right(), bottom));
+        ui.ctx().data_mut(|d| d.insert_temp(head_id, head));
+    }
     action
 }
 
@@ -2327,6 +2363,9 @@ impl App {
                     ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
                     changed |= ui.checkbox(&mut s.close_after_login, "Close launcher after login").changed();
+                    changed |= ui
+                        .checkbox(&mut s.click_to_expand, "Click a card to show its details (not just the arrow)")
+                        .changed();
                     changed |= ui
                         .checkbox(&mut s.check_updates, format!("Check for updates on start (you have v{})", update::current()))
                         .changed();
