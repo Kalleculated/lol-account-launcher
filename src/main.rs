@@ -1848,7 +1848,7 @@ fn account_card(
                         }
                     });
 
-                    // "EUW · [crest] Emerald III 54 LP ●●●●● · MMR ▲ · Decay in 2d"
+                    // "EUW · [crest] Emerald III 54 LP ●●●●● · MMR [crest] II · Decay in 2d"
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if !acc.region.is_empty() {
@@ -1871,18 +1871,15 @@ fn account_card(
                                 ui.add_space(2.0);
                                 form_dots(ui, &s.form);
                             }
-                            // "· MMR ▲": a label so the mark isn't read as LP gained; the open card has the full estimate.
+                            // "· MMR [crest] III": the estimated rank without LP, like the open card; hover for the rest.
                             if let Some(m) = mmr_of(s).filter(|_| show_mmr) {
-                                if own_rank(s, m).is_some() {
-                                    ui.label(RichText::new("·").color(MUTED).size(12.0));
-                                    let label = ui.label(RichText::new("MMR").color(MUTED).size(11.0));
-                                    // ▲/▼ a division or more above/below the rank, ≈ when about equal.
-                                    let mark = match mmr_trend(s, m) {
-                                        Some(up) => trend_arrow(ui, up),
-                                        None => ui.label(RichText::new("≈").color(MUTED).size(13.0).strong()),
-                                    };
-                                    label.union(mark).on_hover_text(mmr_tooltip(s, m));
-                                }
+                                ui.label(RichText::new("·").color(MUTED).size(12.0));
+                                let r = rank::rank_of_score(m.score);
+                                let label = ui.label(RichText::new("MMR").color(MUTED).size(11.0));
+                                crest_image(ui, icons, &r.tier, 16.0);
+                                let text = if r.division.is_empty() { rank::tier_name(&r.tier) } else { r.division.clone() };
+                                let mark = ui.label(RichText::new(text).color(color_of_tier(&r.tier)).size(12.0).strong());
+                                label.union(mark).on_hover_text(mmr_tooltip(s, m));
                             }
                             if let Some(left) = rank::decay_days_left(s, store::now()).filter(|d| *d <= DECAY_WARN_DAYS) {
                                 let (text, color) = match left {

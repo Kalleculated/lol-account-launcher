@@ -154,11 +154,11 @@ Binary: `target\release\lol-login.exe`
 With a Riot API key, each refresh also estimates the account's MMR from its last 5 ranked games
 (Solo/Duo only, never Flex): the average current Solo/Duo rank of the other players in those
 games, with every ranked player counting once. Other MMR sites work along the same lines, but
-their exact methods aren't published. After the LP, the card shows "MMR" with a green up arrow
-when the lobbies were a division (100 LP) or more above the account's Solo/Duo rank, a red down
-arrow when that far below, and ≈ when within a division (hover it for the estimate). The card's
-details show it as e.g. `MMR ≈ Emerald I`, colored by tier, and explain it on hover (lobby rank
-with LP, wins/losses in those games, how far from your rank). Riot doesn't publish MMR, so this is
+their exact methods aren't published. After the recent games, the card shows "MMR" with the
+estimated rank's crest and division (e.g. Emerald crest and "I"; no LP), colored by tier. The
+card's details show it with LP and a green up or red down arrow when it's a division (100 LP) or
+more above or below the account's Solo/Duo rank. Hovering either explains it (lobby rank with LP,
+wins/losses in those games, how far from your rank). Riot doesn't publish MMR, so this is
 only a guess, based on the players' ranks now (not at game time). Unranked players are left out,
 and a game counts only with at least 3 ranked players.
 
