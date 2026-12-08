@@ -138,8 +138,8 @@ Binary: `target\release\lol-login.exe`
   decay, MMR estimate), the LP chart, the recent Solo/Duo games (champion, result, K/D/A, CS
   per minute, length) and the account's note. Open cards stay open after a restart.
 - LP history: each rank update (League client at login, or Riot API refresh) records the
-  Solo/Duo rank when it changed. The details show it as a chart with tier borders and the LP
-  gained or lost today, in 7 and in 30 days. Riot doesn't publish past LP, so the chart starts
+  Solo/Duo rank when it changed. The details show it as a chart with tier borders, the peak rank and the LP
+  gained or lost in the last 7 and 30 days. Riot doesn't publish past LP, so the chart starts
   from the last rank already saved and fills in from the next rank change on.
 - Recent games saved before the details existed show "—" until the next refresh or login
   fetches them again.

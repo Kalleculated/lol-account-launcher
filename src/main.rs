@@ -32,6 +32,9 @@ const PANEL: Color32 = Color32::from_rgb(14, 15, 23);
 const CARD: Color32 = Color32::from_rgb(18, 20, 30);
 const CARD_HOVER: Color32 = Color32::from_rgb(28, 30, 45);
 const BORDER: Color32 = Color32::from_rgb(33, 36, 52);
+/// Buttons and pills on a card, a step lighter so they stand out from it.
+const CHIP: Color32 = Color32::from_rgb(32, 35, 52);
+const CHIP_HOVER: Color32 = Color32::from_rgb(42, 45, 68);
 const ACCENT: Color32 = Color32::from_rgb(139, 140, 248);
 const ACCENT_HOVER: Color32 = Color32::from_rgb(160, 161, 252);
 const ON_ACCENT: Color32 = Color32::from_rgb(14, 14, 26);
@@ -40,6 +43,11 @@ const TEAL: Color32 = Color32::from_rgb(74, 200, 150);
 const TEXT: Color32 = Color32::from_rgb(234, 236, 244);
 const MUTED: Color32 = Color32::from_rgb(124, 130, 156);
 const DANGER: Color32 = Color32::from_rgb(232, 96, 106);
+/// Section headings.
+const HEADING: Color32 = MUTED;
+/// Win and loss row tints in the recent games.
+const WIN_BG: Color32 = Color32::from_rgb(24, 30, 60);
+const LOSS_BG: Color32 = Color32::from_rgb(48, 22, 32);
 
 const REGIONS: &[&str] = &["EUW", "EUNE", "NA", "KR", "BR", "LAN", "LAS", "OCE", "TR", "RU", "JP", "SEA", "TW", "VN", "ME"];
 const MIN_MASTER_LEN: usize = 8;
@@ -1418,14 +1426,10 @@ impl eframe::App for App {
                             continue;
                         }
                         section_label(ui, title, list.len());
-                        egui::Frame::new()
-                            .fill(PANEL)
-                            .stroke(Stroke::new(1.0, BORDER))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::same(6))
-                            .show(ui, |ui| {
+                        // Each account is its own raised card, like the panels on DPM.
+                        ui.scope(|ui| {
                                 ui.set_width(ui.available_width());
-                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.spacing_mut().item_spacing.y = 6.0;
                                 for acc in list {
                                     let expanded = self.settings.expanded.contains(&acc.id);
                                     let a = account_card(ui, acc, busy, self.settings.launch_league, self.settings.show_mmr, &self.settings.links, expanded, &mut self.icons);
@@ -1640,52 +1644,55 @@ fn decay_text(s: &RankStats) -> Option<String> {
     })
 }
 
-/// "+12 LP", "−8 LP", "±0 LP"
-fn lp_delta(d: i32) -> String {
-    if d > 0 {
-        format!("+{d} LP")
-    } else if d < 0 {
-        format!("−{} LP", -d)
-    } else {
-        "±0 LP".into()
-    }
-}
-
-/// Step chart of the rank over time (it only changes after games), with tier borders.
-fn lp_chart(ui: &mut egui::Ui, h: &[vault::LpPoint], now: u64, width: f32) {
-    use egui::{Align2, FontId, Shape, pos2};
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 110.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, CornerRadius::same(6), BG);
-    let plot = rect.shrink2(Vec2::new(8.0, 16.0));
-    let lo = h.iter().map(|p| p.score).min().unwrap_or(0);
-    let hi = h.iter().map(|p| p.score).max().unwrap_or(0);
-    let (lo, hi) = if hi - lo < 50 { (lo - 25, hi + 25) } else { (lo, hi) };
+/// LP over time like DPM's chart: dashed lines at the tier borders marked with
+/// the tier's crest, a line colored by tier and a fading fill below it.
+fn lp_chart(ui: &mut egui::Ui, h: &[vault::LpPoint], now: u64, width: f32, icons: &mut icons::Icons) {
+    use egui::epaint::{Mesh, PathStroke};
+    use egui::{Rect, Shape, pos2, vec2};
+    const APEX: i32 = 2800; // Master 0 LP
+    let ctx = ui.ctx().clone();
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 130.0), egui::Sense::hover());
+    let plot = Rect::from_min_max(rect.min + vec2(28.0, 9.0), rect.max - vec2(4.0, 9.0));
+    let min = h.iter().map(|p| p.score).min().unwrap_or(0);
+    let max = h.iter().map(|p| p.score).max().unwrap_or(0);
+    // Whole tiers below Master, so tier borders frame the line; 100 LP steps above.
+    let lo = if min >= APEX { APEX } else { min / 400 * 400 };
+    let hi = if max >= APEX { APEX + ((max - APEX) / 100 + 1) * 100 } else { (max / 400 + 1) * 400 };
     let (t0, t1) = (h[0].at, now.max(h[h.len() - 1].at + 1));
     let x = |t: u64| plot.left() + plot.width() * (t - t0) as f32 / (t1 - t0) as f32;
     let y = |s: i32| plot.bottom() - plot.height() * (s - lo) as f32 / (hi - lo) as f32;
-    let painter = ui.painter();
-    // Tier borders (every 400) inside the range, labeled with the tier that starts there.
-    let mut b = (lo / 400 + 1) * 400;
-    while b < hi {
-        painter.hline(plot.x_range(), y(b), Stroke::new(1.0, MUTED.gamma_multiply(0.3)));
-        let tier = rank::tier_name(&rank::rank_of_score(b).tier);
-        painter.text(pos2(plot.right(), y(b) - 1.0), Align2::RIGHT_BOTTOM, tier, FontId::proportional(10.0), MUTED);
+    // Color of the tier at a height in the plot.
+    let color_at = move |py: f32| {
+        let s = lo as f32 + (plot.bottom() - py) / plot.height() * (hi - lo) as f32;
+        color_of_tier(&rank::rank_of_score(s.round() as i32).tier)
+    };
+    let painter = ui.painter().clone();
+    let mut b = lo;
+    while b <= hi.min(APEX) {
+        let yy = y(b);
+        painter.extend(Shape::dashed_line(&[pos2(plot.left(), yy), pos2(plot.right(), yy)], Stroke::new(1.0, MUTED.gamma_multiply(0.3)), 5.0, 5.0));
+        if let Some(tex) = icons.get(&ctx, icons::crest(&rank::rank_of_score(b).tier)) {
+            let r = Rect::from_center_size(pos2(rect.left() + 12.0, yy), Vec2::splat(20.0));
+            painter.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+        }
         b += 400;
     }
-    let mut pts = Vec::with_capacity(h.len() * 2 + 1);
-    for (i, p) in h.iter().enumerate() {
-        if i > 0 {
-            pts.push(pos2(x(p.at), y(h[i - 1].score)));
-        }
-        pts.push(pos2(x(p.at), y(p.score)));
+    let mut pts: Vec<_> = h.iter().map(|p| pos2(x(p.at), y(p.score))).collect();
+    pts.push(pos2(plot.right(), y(h[h.len() - 1].score)));
+    // Fill: the line's color at the top fading out toward the bottom.
+    let mut mesh = Mesh::default();
+    for w in pts.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let i = mesh.vertices.len() as u32;
+        mesh.colored_vertex(a, color_at(a.y).gamma_multiply(0.22));
+        mesh.colored_vertex(b, color_at(b.y).gamma_multiply(0.22));
+        mesh.colored_vertex(pos2(b.x, plot.bottom()), Color32::TRANSPARENT);
+        mesh.colored_vertex(pos2(a.x, plot.bottom()), Color32::TRANSPARENT);
+        mesh.add_triangle(i, i + 1, i + 2);
+        mesh.add_triangle(i, i + 2, i + 3);
     }
-    let last = h[h.len() - 1].score;
-    pts.push(pos2(plot.right(), y(last)));
-    let color = color_of_tier(&rank::rank_of_score(last).tier);
-    painter.add(Shape::line(pts, Stroke::new(1.5, color)));
-    let label = |s: i32| rank::describe(&rank::rank_of_score(s));
-    painter.text(rect.left_top() + Vec2::new(6.0, 2.0), Align2::LEFT_TOP, label(hi.min(h.iter().map(|p| p.score).max().unwrap_or(hi))), FontId::proportional(10.0), MUTED);
-    painter.text(rect.left_bottom() + Vec2::new(6.0, -2.0), Align2::LEFT_BOTTOM, label(lo.max(h.iter().map(|p| p.score).min().unwrap_or(lo))), FontId::proportional(10.0), MUTED);
+    painter.add(Shape::mesh(mesh));
+    painter.add(Shape::line(pts, PathStroke::new_uv(2.0, move |_, p| color_at(p.y))));
 }
 
 /// One dot per recent Solo/Duo game, oldest left: green win, red loss, gray remake.
@@ -1757,9 +1764,10 @@ fn account_card(
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
 
     let resp = egui::Frame::new()
-        .fill(if hovered { CARD_HOVER } else if expanded { CARD } else { Color32::TRANSPARENT })
-        .corner_radius(CornerRadius::same(8))
-        .inner_margin(Margin::symmetric(10, 8))
+        .fill(if hovered { CARD_HOVER } else { CARD })
+        .stroke(Stroke::new(1.0, if expanded { ACCENT.gamma_multiply(0.35) } else { BORDER }))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -1956,22 +1964,20 @@ fn account_details(ui: &mut egui::Ui, acc: &VaultAccount, show_mmr: bool, icons:
             );
         }
         Some(s) => {
-            if ui.available_width() >= 560.0 {
+            if ui.available_width() >= 600.0 {
                 ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
-                        ui.set_width(220.0);
-                        ranked_column(ui, s, show_mmr, icons);
+                        ui.set_width(280.0);
+                        ranked_card(ui, s, show_mmr, now, icons);
                     });
-                    ui.add_space(16.0);
-                    ui.vertical(|ui| lp_column(ui, s, now));
+                    ui.add_space(12.0);
+                    ui.vertical(|ui| games_list(ui, &s.form, icons));
                 });
             } else {
-                ranked_column(ui, s, show_mmr, icons);
-                ui.add_space(10.0);
-                lp_column(ui, s, now);
+                ranked_card(ui, s, show_mmr, now, icons);
+                ui.add_space(12.0);
+                games_list(ui, &s.form, icons);
             }
-            ui.add_space(12.0);
-            games_list(ui, &acc.id, &s.form, icons);
         }
     }
     ui.add_space(10.0);
@@ -1986,100 +1992,178 @@ fn account_details(ui: &mut egui::Ui, acc: &VaultAccount, show_mmr: bool, icons:
 }
 
 fn detail_heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(MUTED).size(11.0).strong());
+    ui.label(RichText::new(text).color(HEADING).size(11.0).strong().extra_letter_spacing(0.5));
 }
 
-/// Solo/Duo and Flex with crest, rank, wins/losses; then decay and the MMR estimate.
-fn ranked_column(ui: &mut egui::Ui, s: &RankStats, show_mmr: bool, icons: &mut icons::Icons) {
-    let ctx = ui.ctx().clone();
-    ui.spacing_mut().item_spacing.y = 3.0;
-    for (name, r) in [("SOLO/DUO", &s.solo), ("FLEX", &s.flex)] {
-        detail_heading(ui, name);
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            let tier = r.as_ref().map(|r| r.tier.as_str()).unwrap_or("");
-            match icons.get(&ctx, icons::crest(tier)).cloned() {
-                Some(tex) => {
-                    ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(28.0)));
-                }
-                None => {
-                    ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
-                }
-            }
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                match r {
-                    Some(r) => {
-                        ui.label(RichText::new(rank::describe(r)).color(color_of_tier(&r.tier)).size(13.0).strong());
-                        ui.label(RichText::new(win_loss(r)).color(MUTED).size(11.5));
-                    }
-                    None => {
-                        ui.label(RichText::new("Unranked").color(MUTED).size(13.0));
-                    }
-                }
-            });
-        });
-        ui.add_space(4.0);
+/// "EMERALD IV - 66 LP", "MASTER - 120 LP"
+fn rank_caps(r: &vault::Rank) -> String {
+    match r.division.as_str() {
+        "" => format!("{} - {} LP", r.tier.to_uppercase(), r.lp),
+        d => format!("{} {d} - {} LP", r.tier.to_uppercase(), r.lp),
     }
-    if let Some(decay) = decay_text(s) {
-        let left = rank::decay_days_left(s, store::now());
-        let color = match left {
-            Some(0..=3) => Color32::from_rgb(230, 110, 110),
-            Some(d) if d <= DECAY_WARN_DAYS => Color32::from_rgb(230, 175, 80),
-            _ => MUTED,
-        };
-        let resp = ui.label(RichText::new(format!("Decay: {decay}")).color(color).size(11.5));
-        if let Some(left) = left {
-            resp.on_hover_text(decay_tooltip(s, left));
+}
+
+/// "IV - 66 LP" next to a crest; "120 LP" from Master up.
+fn division_lp(r: &vault::Rank) -> String {
+    match r.division.as_str() {
+        "" => format!("{} LP", r.lp),
+        d => format!("{d} - {} LP", r.lp),
+    }
+}
+
+fn crest_image(ui: &mut egui::Ui, icons: &mut icons::Icons, tier: &str, size: f32) {
+    let ctx = ui.ctx().clone();
+    match icons.get(&ctx, icons::crest(tier)).cloned() {
+        Some(tex) => {
+            ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(size)));
+        }
+        None => {
+            ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
         }
     }
-    if let Some(m) = mmr_of(s).filter(|_| show_mmr) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let (title, color) = mmr_title(m);
-            ui.label(RichText::new("MMR ≈").color(MUTED).size(11.5));
-            ui.label(RichText::new(title).color(color).size(11.5).strong());
-            if let Some(up) = mmr_trend(s, m) {
-                trend_arrow(ui, up);
-            }
-        })
-        .response
-        .on_hover_text(mmr_tooltip(s, m));
-        let result = if m.win { "won" } else { "lost" };
-        ui.label(RichText::new(format!("from the last game ({result}, {}), {} ranked players", ago(m.played_at), m.players)).color(MUTED).size(11.0));
-    }
-    ui.label(RichText::new(format!("Updated {}", ago(s.checked_at))).color(MUTED.gamma_multiply(0.8)).size(11.0));
 }
 
-/// Solo/Duo LP chart with the change today, in 7 and in 30 days.
-fn lp_column(ui: &mut egui::Ui, s: &RankStats, now: u64) {
-    let h = &s.lp_history;
-    detail_heading(ui, "SOLO/DUO LP");
-    let note = |ui: &mut egui::Ui, t: &str| {
-        ui.add(egui::Label::new(RichText::new(t).color(MUTED).size(11.5)).wrap());
-    };
-    if s.solo.is_none() {
-        note(ui, "Not ranked in Solo/Duo.");
-        return;
-    }
-    if h.len() < 2 {
-        note(ui, "The chart starts with the next rank change: each login with League and each Riot API refresh saves the rank when it changed.");
-        return;
-    }
-    lp_chart(ui, h, now, ui.available_width().clamp(200.0, 480.0));
-    let changes: Vec<String> = [(1, "Today"), (7, "7 days"), (30, "30 days")]
-        .iter()
-        .filter_map(|&(days, name)| rank::lp_change(h, now.saturating_sub(days * 86_400)).map(|d| format!("{name} {}", lp_delta(d))))
-        .collect();
-    let mut line = format!("Since {}", ago(h[0].at));
-    if !changes.is_empty() {
-        line.push_str(&format!("  ·  {}", changes.join("  ·  ")));
-    }
-    ui.label(RichText::new(line).color(MUTED).size(11.5));
+/// Solo/Duo laid out like DPM's ranked card: crest and rank, LP gained, the LP
+/// chart, peak and MMR; then Flex.
+fn ranked_card(ui: &mut egui::Ui, s: &RankStats, show_mmr: bool, now: u64, icons: &mut icons::Icons) {
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(12))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal(|ui| {
+                detail_heading(ui, "RANKED SOLO/DUO");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(format!("Updated {}", ago(s.checked_at))).color(MUTED).size(10.5));
+                });
+            });
+
+            // Crest left, rank right.
+            ui.horizontal(|ui| {
+                crest_image(ui, icons, s.solo.as_ref().map_or("", |r| r.tier.as_str()), 52.0);
+                ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    ui.add_space(4.0);
+                    match &s.solo {
+                        Some(r) => {
+                            ui.label(RichText::new(rank_caps(r)).color(color_of_tier(&r.tier)).size(17.0).strong());
+                            ui.label(RichText::new(win_loss(r)).color(MUTED).size(12.0));
+                        }
+                        None => {
+                            ui.label(RichText::new("UNRANKED").color(MUTED).size(17.0).strong());
+                        }
+                    }
+                    if let Some(decay) = decay_text(s) {
+                        let left = rank::decay_days_left(s, now);
+                        let color = match left {
+                            Some(0..=3) => DANGER,
+                            Some(d) if d <= DECAY_WARN_DAYS => Color32::from_rgb(230, 175, 80),
+                            _ => MUTED,
+                        };
+                        let resp = ui.label(RichText::new(format!("Decay: {decay}")).color(color).size(11.0));
+                        if let Some(left) = left {
+                            resp.on_hover_text(decay_tooltip(s, left));
+                        }
+                    }
+                });
+            });
+
+            let h = &s.lp_history;
+            if s.solo.is_some() {
+                let changes: Vec<(&str, i32)> = [(30, "Last 30d"), (7, "Last 7d")]
+                    .iter()
+                    .filter_map(|&(days, name)| rank::lp_change(h, now.saturating_sub(days * 86_400)).map(|d| (name, d)))
+                    .collect();
+                if !changes.is_empty() {
+                    ui.horizontal(|ui| {
+                        for (name, d) in changes {
+                            lp_chip(ui, name, d);
+                        }
+                    });
+                }
+                if h.len() >= 2 {
+                    lp_chart(ui, h, now, ui.available_width(), icons);
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new("The LP chart starts with the next rank change: each login with League and each Riot API refresh saves it.")
+                                .color(MUTED)
+                                .size(11.0),
+                        )
+                        .wrap(),
+                    );
+                }
+            }
+
+            // Peak (highest rank saved here) and the MMR estimate side by side.
+            let peak = h.iter().map(|p| p.score).chain(s.solo.as_ref().map(rank::score)).max();
+            let mmr = mmr_of(s).filter(|_| show_mmr);
+            if peak.is_some() || mmr.is_some() {
+                ui.separator();
+                ui.columns(2, |cols| {
+                    if let Some(p) = peak {
+                        let since = h.first().map(|p| ago(p.at)).unwrap_or_else(|| "now".into());
+                        rank_stat(&mut cols[0], "PEAK", &rank::rank_of_score(p), None, icons)
+                            .on_hover_text(format!("Highest Solo/Duo rank saved here (since {since})."));
+                    }
+                    if let Some(m) = mmr {
+                        let col = &mut cols[if peak.is_some() { 1 } else { 0 }];
+                        rank_stat(col, "MMR", &rank::rank_of_score(m.score), mmr_trend(s, m), icons).on_hover_text(mmr_tooltip(s, m));
+                    }
+                });
+            }
+
+            ui.separator();
+            ui.horizontal(|ui| {
+                detail_heading(ui, "RANKED FLEX");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &s.flex {
+                    Some(r) => {
+                        ui.label(RichText::new(division_lp(r)).color(color_of_tier(&r.tier)).size(13.0).strong())
+                            .on_hover_text(format!("{}\n{}", rank::describe(r), win_loss(r)));
+                        crest_image(ui, icons, &r.tier, 20.0);
+                    }
+                    None => {
+                        ui.label(RichText::new("Unranked").color(MUTED).size(12.5));
+                    }
+                });
+            });
+        });
+}
+
+/// "Last 7d ▲ 45 LP"
+fn lp_chip(ui: &mut egui::Ui, name: &str, d: i32) {
+    egui::Frame::new().fill(CARD).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 3)).show(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            ui.label(RichText::new(name).color(MUTED).size(11.0));
+            if d != 0 {
+                trend_arrow(ui, d > 0);
+            }
+            ui.label(RichText::new(if d == 0 { "±0".to_string() } else { d.abs().to_string() }).color(TEXT).size(13.0).strong());
+            ui.label(RichText::new("LP").color(MUTED).size(11.0));
+        });
+    });
+}
+
+/// "PEAK  [crest] IV - 66 LP", with an optional trend arrow.
+fn rank_stat(ui: &mut egui::Ui, name: &str, r: &vault::Rank, trend: Option<bool>, icons: &mut icons::Icons) -> egui::Response {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.label(RichText::new(name).color(MUTED).size(11.0).strong());
+        crest_image(ui, icons, &r.tier, 20.0);
+        ui.label(RichText::new(division_lp(r)).color(color_of_tier(&r.tier)).size(12.5).strong());
+        if let Some(up) = trend {
+            trend_arrow(ui, up);
+        }
+    })
+    .response
 }
 
 /// One row per recent Solo/Duo game: champion, result, K/D/A, CS, length, when.
-fn games_list(ui: &mut egui::Ui, id: &str, form: &[vault::FormGame], icons: &mut icons::Icons) {
+fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Icons) {
     let ctx = ui.ctx().clone();
     detail_heading(ui, "RECENT SOLO/DUO GAMES");
     if form.is_empty() {
@@ -2088,19 +2172,24 @@ fn games_list(ui: &mut egui::Ui, id: &str, form: &[vault::FormGame], icons: &mut
         );
         return;
     }
-    let (green, red) = (Color32::from_rgb(110, 200, 130), Color32::from_rgb(230, 110, 110));
-    egui::Grid::new(("games", id)).num_columns(6).spacing([18.0, 4.0]).show(ui, |ui| {
-        for g in form {
-            let (result, color) = match (g.remake, g.win) {
-                (true, _) => ("Remake", MUTED),
-                (_, true) => ("Win", green),
-                _ => ("Loss", red),
-            };
+    // One tinted row per game, blue for a win and red for a loss, like DPM.
+    ui.spacing_mut().item_spacing.y = 4.0;
+    for g in form {
+        let (result, color, fill) = match (g.remake, g.win) {
+            (true, _) => ("Remake", MUTED, PANEL),
+            (_, true) => ("Win", ACCENT, WIN_BG),
+            _ => ("Loss", DANGER, LOSS_BG),
+        };
+        egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Drop the less important columns when the row is narrow (details beside the ranked card).
+            let w = ui.available_width();
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 8.0;
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
-                // A colored edge marks the result, like the form dots.
-                ui.painter().rect_filled(rect.expand(1.5), CornerRadius::same(6), color.gamma_multiply(0.7));
+                ui.spacing_mut().item_spacing.x = 10.0;
+                // A colored bar at the left edge marks the result.
+                let (bar, _) = ui.allocate_exact_size(Vec2::new(3.0, 26.0), egui::Sense::hover());
+                ui.painter().rect_filled(bar, CornerRadius::same(2), color);
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(26.0), egui::Sense::hover());
                 match (g.champion > 0).then(|| icons.get(&ctx, icons::Icon::Champion(g.champion)).cloned()).flatten() {
                     Some(tex) => {
                         egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).corner_radius(5).paint_at(ui, rect);
@@ -2109,26 +2198,39 @@ fn games_list(ui: &mut egui::Ui, id: &str, form: &[vault::FormGame], icons: &mut
                         ui.painter().rect_filled(rect, CornerRadius::same(5), BORDER);
                     }
                 }
-                ui.add_sized([46.0, 18.0], egui::Label::new(RichText::new(result).color(color).size(12.0).strong()));
-            });
-            if g.champion == 0 {
-                // Saved before details were kept: filled in by the next refresh.
-                for _ in 0..3 {
-                    ui.label(RichText::new("—").color(MUTED).size(12.0));
+                ui.add_sized([50.0, 18.0], egui::Label::new(RichText::new(result).color(color).size(12.0).strong()));
+                if g.champion == 0 {
+                    // Saved before details were kept: filled in by the next refresh.
+                    ui.add_sized([210.0, 18.0], egui::Label::new(RichText::new("—").color(MUTED).size(12.0)));
+                } else {
+                    let mins = (g.duration as f32 / 60.0).max(1.0);
+                    let ratio = if g.deaths == 0 { "Perfect".to_string() } else { format!("{:.1}", (g.kills + g.assists) as f32 / g.deaths as f32) };
+                    // K / D / A with the deaths in red, as on DPM.
+                    let mut kda = egui::text::LayoutJob::default();
+                    let font = FontId::proportional(13.0);
+                    let part = |job: &mut egui::text::LayoutJob, t: &str, c: Color32| {
+                        job.append(t, 0.0, egui::TextFormat { font_id: font.clone(), color: c, ..Default::default() })
+                    };
+                    part(&mut kda, &format!("{} / ", g.kills), TEXT);
+                    part(&mut kda, &g.deaths.to_string(), DANGER);
+                    part(&mut kda, &format!(" / {}", g.assists), TEXT);
+                    ui.add_sized([74.0, 18.0], egui::Label::new(kda));
+                    if w >= 330.0 {
+                        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(format!("{ratio} KDA")).color(GOLD).size(12.0).strong()));
+                    }
+                    if w >= 480.0 {
+                        ui.add_sized([110.0, 18.0], egui::Label::new(RichText::new(format!("{} CS · {:.1}/m", g.cs, g.cs as f32 / mins)).color(MUTED).size(12.0)));
+                    }
                 }
-            } else {
-                let mins = (g.duration as f32 / 60.0).max(1.0);
-                let ratio = if g.deaths == 0 { "Perfect".to_string() } else { format!("{:.1}", (g.kills + g.assists) as f32 / g.deaths as f32) };
-                ui.label(RichText::new(format!("{} / {} / {}", g.kills, g.deaths, g.assists)).color(TEXT).size(12.0).strong());
-                ui.label(RichText::new(format!("{ratio} KDA")).color(MUTED).size(12.0));
-                ui.label(RichText::new(format!("{} CS ({:.1}/m)", g.cs, g.cs as f32 / mins)).color(MUTED).size(12.0));
-            }
-            let length = if g.duration > 0 { format!("{}:{:02}", g.duration / 60, g.duration % 60) } else { String::new() };
-            ui.label(RichText::new(length).color(MUTED).size(12.0));
-            ui.label(RichText::new(ago(g.played_at)).color(MUTED).size(12.0));
-            ui.end_row();
-        }
-    });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(RichText::new(ago(g.played_at)).color(MUTED).size(11.5));
+                    if g.duration > 0 && w >= 400.0 {
+                        ui.label(RichText::new(format!("{}:{:02}", g.duration / 60, g.duration % 60)).color(TEXT).size(12.0));
+                    }
+                });
+            });
+        });
+    }
 }
 
 impl App {
@@ -2779,7 +2881,7 @@ fn primary_button(text: &str) -> egui::Button<'static> {
 
 fn secondary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(TEXT))
-        .fill(CARD)
+        .fill(CHIP)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(90.0, 32.0))
@@ -2810,7 +2912,7 @@ fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
 fn section_label(ui: &mut egui::Ui, title: &str, count: usize) {
     ui.horizontal(|ui| {
         ui.add_space(4.0);
-        ui.label(RichText::new(title).size(11.0).color(MUTED).strong().extra_letter_spacing(1.0));
+        ui.label(RichText::new(title).size(11.0).color(HEADING).strong().extra_letter_spacing(1.0));
         ui.label(RichText::new(count.to_string()).size(11.0).color(MUTED.gamma_multiply(0.6)));
     });
     ui.add_space(2.0);
@@ -2938,7 +3040,7 @@ fn glyph_button_base() -> egui::Button<'static> {
 fn paint_glyph_button(ui: &egui::Ui, resp: &egui::Response, g: Glyph) {
     let lit = resp.hovered() || resp.has_focus();
     if lit {
-        ui.painter().rect_filled(resp.rect, CornerRadius::same(8), CARD_HOVER);
+        ui.painter().rect_filled(resp.rect, CornerRadius::same(8), CHIP_HOVER);
     }
     paint_glyph(ui.painter(), resp.rect.center(), 7.0, g, if lit { TEXT } else { MUTED });
 }
@@ -2993,9 +3095,9 @@ fn tinted_button(ui: &mut egui::Ui, g: Glyph, text: &str, enabled: bool, strong:
     let hot = enabled && resp.hovered();
     let (fill, fg) = match (enabled, strong || hot) {
         (false, _) if strong => (ACCENT.gamma_multiply(0.35), ON_ACCENT.gamma_multiply(0.7)),
-        (false, _) => (CARD_HOVER.gamma_multiply(0.6), MUTED.gamma_multiply(0.6)),
+        (false, _) => (CHIP.gamma_multiply(0.6), MUTED.gamma_multiply(0.6)),
         (true, true) => (if hot { ACCENT_HOVER } else { ACCENT }, ON_ACCENT),
-        (true, false) => (CARD_HOVER, TEXT),
+        (true, false) => (CHIP, TEXT),
     };
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(13.5), fg);
@@ -3056,14 +3158,14 @@ fn apply_theme(ctx: &egui::Context) {
         w.corner_radius = CornerRadius::same(8);
     }
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
-    v.widgets.inactive.bg_fill = CARD;
-    v.widgets.inactive.weak_bg_fill = CARD;
+    v.widgets.inactive.bg_fill = CHIP;
+    v.widgets.inactive.weak_bg_fill = CHIP;
     v.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER);
     v.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT.gamma_multiply(0.6));
     v.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT);
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    v.widgets.hovered.weak_bg_fill = CARD_HOVER;
-    v.widgets.hovered.bg_fill = CARD_HOVER;
+    v.widgets.hovered.weak_bg_fill = CHIP_HOVER;
+    v.widgets.hovered.bg_fill = CHIP_HOVER;
     v.faint_bg_color = CARD;
     ctx.set_visuals(v);
     ctx.global_style_mut(|s| {
