@@ -1200,8 +1200,11 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
+    /// Background work. eframe also calls this while the window is minimized or
+    /// hidden (when `ui` doesn't run), so tray clicks and "show" requests from a
+    /// second start still get through.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        let ctx = ctx.clone();
         self.poll_sync();
         self.poll_update(&ctx);
         self.handle_tray(&ctx);
@@ -1239,7 +1242,10 @@ impl eframe::App for App {
                 ctx.request_repaint_after(due - now);
             }
         }
+    }
 
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         let unlocked = self.screen.is_none();
         if unlocked {
             self.poll_ranks();
@@ -1259,14 +1265,37 @@ impl eframe::App for App {
         let status = self.status();
         let busy = matches!(status, Status::Busy(_));
 
+        // The window has no Windows title bar: the header is the title bar.
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        resize_edges(&ctx, maximized);
+
         // Header
         egui::Panel::top("header")
-            .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 14)))
+            .frame(egui::Frame::new().fill(BG).inner_margin(Margin { left: 20, right: 10, top: 14, bottom: 14 }))
             .show(ui, |ui| {
+                // Empty header space moves the window; a double-click maximizes it.
+                let bar = ui.interact(
+                    ui.max_rect().expand2(Vec2::new(20.0, 14.0)),
+                    ui.scope_id().with("title-bar"),
+                    egui::Sense::click_and_drag(),
+                );
+                if bar.double_clicked() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                } else if bar.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
                 ui.horizontal(|ui| {
                     brand(ui);
-                    if unlocked {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        window_buttons(ui, maximized);
+                        if unlocked {
+                            ui.add_space(8.0);
+                            ui.painter().vline(
+                                ui.cursor().right(),
+                                egui::Rangef::new(ui.max_rect().center().y - 10.0, ui.max_rect().center().y + 10.0),
+                                Stroke::new(1.0, BORDER),
+                            );
+                            ui.add_space(8.0);
                             if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
                                 self.show_settings = !self.show_settings;
                             }
@@ -1307,8 +1336,8 @@ impl eframe::App for App {
                             if accent_button(ui, Glyph::Plus, "Add account", true).clicked() {
                                 self.form = Some(Form { region: "EUW".into(), ..Default::default() });
                             }
-                        });
-                    }
+                        }
+                    });
                 });
             });
 
@@ -1613,7 +1642,7 @@ fn brand(ui: &mut egui::Ui) {
     ui.add(egui::Image::new((tex.id(), size)));
 
     ui.add_space(5.0);
-    let text = ui.label(RichText::new("Warded").font(FontId::proportional(19.0)).color(TEXT).strong());
+    let text = ui.add(egui::Label::new(RichText::new("Warded").font(FontId::proportional(19.0)).color(TEXT).strong()).selectable(false));
     let (left, right, y) = (text.rect.left(), text.rect.right() + 18.0, text.rect.bottom() + 1.0);
     let mut m = Mesh::default();
     for (x, c) in [(left, ACCENT), (right, Color32::TRANSPARENT)] {
@@ -3186,6 +3215,95 @@ fn glyph_button(ui: &mut egui::Ui, g: Glyph, tip: &str) -> egui::Response {
     resp.on_hover_text(tip)
 }
 
+/// Minimize, maximize/restore and close, laid out right to left.
+fn window_buttons(ui: &mut egui::Ui, maximized: bool) {
+    use egui::{ViewportCommand as Cmd, vec2};
+    #[derive(Clone, Copy, PartialEq)]
+    enum W {
+        Close,
+        Max,
+        Min,
+    }
+    ui.spacing_mut().item_spacing.x = 2.0;
+    for w in [W::Close, W::Max, W::Min] {
+        let resp = ui.add(egui::Button::new("").frame(false).min_size(vec2(36.0, 30.0)));
+        let lit = resp.hovered();
+        let p = ui.painter();
+        if lit {
+            let fill = if w == W::Close { Color32::from_rgb(196, 43, 28) } else { CHIP_HOVER };
+            p.rect_filled(resp.rect, CornerRadius::same(8), fill);
+        }
+        let col = if lit { Color32::WHITE } else { MUTED };
+        let st = Stroke::new(1.2, col);
+        let c = resp.rect.center();
+        let r = 5.0;
+        match w {
+            W::Close => {
+                p.line_segment([c - vec2(r, r), c + vec2(r, r)], st);
+                p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], st);
+            }
+            W::Max if maximized => {
+                // Restore: a window behind another.
+                let front = egui::Rect::from_center_size(c + vec2(-1.5, 1.5), Vec2::splat(8.0));
+                p.rect_stroke(front, CornerRadius::same(1), st, egui::StrokeKind::Middle);
+                p.add(egui::Shape::line(
+                    vec![front.left_top() + vec2(2.5, -2.5), front.right_top() + vec2(2.5, -2.5), front.right_bottom() + vec2(2.5, -2.5)],
+                    st,
+                ));
+            }
+            W::Max => {
+                let rect = egui::Rect::from_center_size(c, Vec2::splat(10.0));
+                p.rect_stroke(rect, CornerRadius::same(1), st, egui::StrokeKind::Middle);
+            }
+            W::Min => {
+                p.line_segment([c - vec2(r, 0.0), c + vec2(r, 0.0)], st);
+            }
+        }
+        let (tip, cmd) = match w {
+            W::Close => ("Close", Cmd::Close),
+            W::Max if maximized => ("Restore", Cmd::Maximized(false)),
+            W::Max => ("Maximize", Cmd::Maximized(true)),
+            W::Min => ("Minimize", Cmd::Minimized(true)),
+        };
+        if resp.on_hover_text(tip).clicked() {
+            ui.ctx().send_viewport_cmd(cmd);
+        }
+    }
+}
+
+/// Without a Windows frame, the window resizes from a thin band along its edges.
+fn resize_edges(ctx: &egui::Context, maximized: bool) {
+    use egui::{CursorIcon, ResizeDirection as D};
+    const BAND: f32 = 8.0;
+    if maximized {
+        return;
+    }
+    let rect = ctx.content_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else { return };
+    let (l, r) = (pos.x - rect.left() < BAND, rect.right() - pos.x < BAND);
+    let (t, b) = (pos.y - rect.top() < BAND, rect.bottom() - pos.y < BAND);
+    let dir = match (l, r, t, b) {
+        (true, _, true, _) => D::NorthWest,
+        (_, true, true, _) => D::NorthEast,
+        (true, _, _, true) => D::SouthWest,
+        (_, true, _, true) => D::SouthEast,
+        (true, ..) => D::West,
+        (_, true, ..) => D::East,
+        (_, _, true, _) => D::North,
+        (_, _, _, true) => D::South,
+        _ => return,
+    };
+    ctx.set_cursor_icon(match dir {
+        D::NorthWest | D::SouthEast => CursorIcon::ResizeNwSe,
+        D::NorthEast | D::SouthWest => CursorIcon::ResizeNeSw,
+        D::West | D::East => CursorIcon::ResizeHorizontal,
+        D::North | D::South => CursorIcon::ResizeVertical,
+    });
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+}
+
 /// Filled accent button with a leading line icon ("▶ Play", "+ Add account").
 fn accent_button(ui: &mut egui::Ui, g: Glyph, text: &str, enabled: bool) -> egui::Response {
     tinted_button(ui, g, text, enabled, true)
@@ -3300,6 +3418,7 @@ fn main() -> eframe::Result {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("Warded")
+                .with_decorations(false)
                 .with_inner_size([660.0, 640.0])
                 .with_min_inner_size([460.0, 420.0])
                 .with_icon(window_icon())
