@@ -249,8 +249,9 @@ impl App {
             hide_in: if start_hidden { 2 } else { 0 },
         };
         update::cleanup_old();
-        let icon = window_icon();
-        app.tray = tray::Tray::new(&cc.egui_ctx, icon.rgba.clone(), icon.width, icon.height);
+        // Small icons are 16 px at 100 % scaling.
+        let tray = tray_icon_rgba((16.0 * cc.egui_ctx.pixels_per_point()).round() as u32);
+        app.tray = tray::Tray::new(&cc.egui_ctx, tray.as_raw().clone(), tray.width(), tray.height());
         instance::listen(cc.egui_ctx.clone());
         if app.tray.is_none() && start_hidden {
             // No tray to come back from: never stay invisible.
@@ -1263,7 +1264,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 14)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Warded").font(FontId::proportional(18.0)).color(TEXT).strong());
+                    brand(ui);
                     if unlocked {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
@@ -1591,6 +1592,82 @@ fn mmr_trend(s: &RankStats, m: &vault::MmrEstimate) -> Option<bool> {
         Some(d) if d <= -100 => Some(false),
         _ => None,
     }
+}
+
+/// Header size of the logo, in points (height).
+const LOGO: f32 = 38.0;
+
+/// Header logo (assets/logo.png, recolored to the accent), then "Warded" with an
+/// underline that fades out to the right.
+fn brand(ui: &mut egui::Ui) {
+    use egui::epaint::Mesh;
+    use egui::{Shape, pos2};
+    let id = egui::Id::unique("brand-logo");
+    let tex = ui.ctx().data(|d| d.get_temp::<egui::TextureHandle>(id)).unwrap_or_else(|| {
+        let opts = egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear));
+        let tex = ui.ctx().load_texture("brand-logo", logo_image(), opts);
+        ui.ctx().data_mut(|d| d.insert_temp(id, tex.clone()));
+        tex
+    });
+    let size = tex.resolution_vec2() * (LOGO / tex.resolution_vec2().y);
+    ui.add(egui::Image::new((tex.id(), size)));
+
+    ui.add_space(5.0);
+    let text = ui.label(RichText::new("Warded").font(FontId::proportional(19.0)).color(TEXT).strong());
+    let (left, right, y) = (text.rect.left(), text.rect.right() + 18.0, text.rect.bottom() + 1.0);
+    let mut m = Mesh::default();
+    for (x, c) in [(left, ACCENT), (right, Color32::TRANSPARENT)] {
+        m.colored_vertex(pos2(x, y), c);
+        m.colored_vertex(pos2(x, y + 2.0), c);
+    }
+    m.add_triangle(0, 1, 2);
+    m.add_triangle(1, 3, 2);
+    ui.painter().add(Shape::mesh(m));
+}
+
+fn logo_image() -> egui::ColorImage {
+    let img = logo_rgba();
+    egui::ColorImage::from_rgba_unmultiplied([img.width() as usize, img.height() as usize], img.as_raw())
+}
+
+/// assets/logo.png cropped to its visible part, with its red turned into a
+/// bright violet and its translucent dark-red disc into deep indigo. Alpha and
+/// shading stay as drawn. Also the source of the app icon (`write_app_icon`).
+fn logo_rgba() -> image::RgbaImage {
+    let mut img = image::load_from_memory(include_bytes!("../assets/logo.png")).expect("logo.png").to_rgba8();
+    let (w, h) = img.dimensions();
+    let seen = |x: u32, y: u32| img.get_pixel(x, y)[3] > 8;
+    let cols: Vec<u32> = (0..w).filter(|&x| (0..h).any(|y| seen(x, y))).collect();
+    let rows: Vec<u32> = (0..h).filter(|&y| (0..w).any(|x| seen(x, y))).collect();
+    let (x0, x1, y0, y1) = (cols[0], *cols.last().unwrap(), rows[0], *rows.last().unwrap());
+    img = image::imageops::crop_imm(&img, x0, y0, x1 - x0 + 1, y1 - y0 + 1).to_image();
+
+    let (red, fill) = ([255.0, 33.0], [78.0, 43.0]); // R, G of the source colors
+    let (to_red, to_fill) = ([164.0, 165.0, 255.0], [34.0, 34.0, 66.0]);
+    for p in img.pixels_mut() {
+        let [r, g, b, _] = p.0.map(f32::from);
+        // How far from the disc's fill toward the red, and how much darker or
+        // lighter than that mix this pixel is (shadow, highlight).
+        let t = (((r - g) - (fill[0] - fill[1])) / ((red[0] - red[1]) - (fill[0] - fill[1]))).clamp(0.0, 1.0);
+        let expect = fill[0] + (red[0] - fill[0]) * t;
+        let shade = (r.max(g).max(b) / expect).clamp(0.0, 1.3);
+        for i in 0..3 {
+            p.0[i] = ((to_fill[i] + (to_red[i] - to_fill[i]) * t) * shade).min(255.0) as u8;
+        }
+    }
+    img
+}
+
+/// The logo's disc without its pointer, for icons: square, and readable down to
+/// 16 px where the pointer would only shrink the disc.
+fn logo_disc() -> image::RgbaImage {
+    let logo = logo_rgba();
+    image::imageops::crop_imm(&logo, 0, 0, logo.width(), logo.width().min(logo.height())).to_image()
+}
+
+/// The tray icon, resampled to exactly `px` pixels so Windows doesn't scale it.
+fn tray_icon_rgba(px: u32) -> image::RgbaImage {
+    image::imageops::resize(&logo_disc(), px, px, image::imageops::FilterType::Lanczos3)
 }
 
 /// Small filled triangle: green pointing up, or red pointing down.
@@ -3415,32 +3492,18 @@ fn demo_mmr(i: usize, now: u64) -> Option<vault::MmrEstimate> {
     (i != 2).then(|| vault::MmrEstimate { match_id: format!("EUW1_{i}"), queue: 420, played_at: now - 5_400, score, players: 9, win: i == 0, games: Vec::new() })
 }
 
-/// Renders assets/icon.svg to assets/icon.ico (16–256 px) and assets/icon.png.
-/// Run after editing the SVG: `cargo test write_app_icon -- --ignored`
+/// Renders the logo's disc (`logo_disc`) to assets/icon.ico (16–256 px) and
+/// assets/icon.png. Run after changing the logo: `cargo test write_app_icon -- --ignored`
 #[cfg(test)]
 #[test]
 #[ignore]
 fn write_app_icon() {
     use image::codecs::ico::{IcoEncoder, IcoFrame};
-    let svg = std::fs::read("assets/icon.svg").unwrap();
-    let tree = resvg::usvg::Tree::from_data(&svg, &resvg::usvg::Options::default()).unwrap();
-    let render = |size: u32| {
-        let mut pm = resvg::tiny_skia::Pixmap::new(size, size).unwrap();
-        let s = size as f32 / tree.size().width();
-        resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(s, s), &mut pm.as_mut());
-        // tiny-skia is premultiplied; PNG/ICO want straight alpha.
-        let rgba: Vec<u8> = pm.pixels().iter().flat_map(|p| {
-            let c = p.demultiply();
-            [c.red(), c.green(), c.blue(), c.alpha()]
-        }).collect();
-        image::RgbaImage::from_raw(size, size, rgba).unwrap()
-    };
+    let disc = logo_disc();
+    let render = |size: u32| image::imageops::resize(&disc, size, size, image::imageops::FilterType::Lanczos3);
     let frames: Vec<IcoFrame> = [16, 20, 24, 32, 40, 48, 64, 128, 256]
         .into_iter()
-        .map(|s| {
-            let img = render(s);
-            IcoFrame::as_png(img.as_raw(), s, s, image::ExtendedColorType::Rgba8).unwrap()
-        })
+        .map(|s| IcoFrame::as_png(render(s).as_raw(), s, s, image::ExtendedColorType::Rgba8).unwrap())
         .collect();
     IcoEncoder::new(std::fs::File::create("assets/icon.ico").unwrap()).encode_images(&frames).unwrap();
     render(256).save("assets/icon.png").unwrap();
