@@ -1572,12 +1572,13 @@ fn mmr_of(s: &RankStats) -> Option<&vault::MmrEstimate> {
 fn own_rank<'a>(s: &'a RankStats, _: &vault::MmrEstimate) -> Option<&'a vault::Rank> {
     s.solo.as_ref()
 }
-
+/// Some(true) when the lobby was a division (100 LP) or more above the account's rank, Some(false) when
+/// that far below, None when about equal (or the account has no Solo/Duo rank).
 /// Some(true) when the lobby was clearly above the account's rank, Some(false) when below.
 fn mmr_trend(s: &RankStats, m: &vault::MmrEstimate) -> Option<bool> {
     match own_rank(s, m).map(|r| m.score - rank::score(r)) {
-        Some(d) if d >= 50 => Some(true),
-        Some(d) if d <= -50 => Some(false),
+        Some(d) if d >= 100 => Some(true),
+        Some(d) if d <= -100 => Some(false),
         _ => None,
     }
 }
@@ -1608,7 +1609,7 @@ fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
     if let Some(r) = own_rank(s, m) {
         let d = m.score - rank::score(r);
         t.push_str(&match d {
-            -49..=49 => format!("\nAbout your {queue} rank."),
+            -99..=99 => format!("\nAbout your {queue} rank (within a division)."),
             _ if d > 0 => format!("\nAbout {d} LP above your {queue} rank."),
             _ => format!("\nAbout {} LP below your {queue} rank.", -d),
         });
@@ -1813,7 +1814,7 @@ fn account_card(
                         }
                     });
 
-                    // "EUW · [crest] Emerald III 54 LP ▲ ●●●●●"
+                    // "EUW · [crest] Emerald III 54 LP ●●●●● · MMR ▲ · Decay in 2d"
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if !acc.region.is_empty() {
@@ -1832,10 +1833,21 @@ fn account_card(
                             if let Some(r) = shown {
                                 ui.label(RichText::new(format!("{} LP", r.lp)).color(MUTED).size(12.0));
                             }
-                            // Only the arrow: the open card has the full estimate.
+                            if !s.form.is_empty() {
+                                ui.add_space(2.0);
+                                form_dots(ui, &s.form);
+                            }
+                            // "· MMR ▲": a label so the mark isn't read as LP gained; the open card has the full estimate.
                             if let Some(m) = mmr_of(s).filter(|_| show_mmr) {
-                                if let Some(up) = mmr_trend(s, m) {
-                                    trend_arrow(ui, up).on_hover_text(mmr_tooltip(s, m));
+                                if own_rank(s, m).is_some() {
+                                    ui.label(RichText::new("·").color(MUTED).size(12.0));
+                                    let label = ui.label(RichText::new("MMR").color(MUTED).size(11.0));
+                                    // ▲/▼ a division or more above/below the rank, ≈ when about equal.
+                                    let mark = match mmr_trend(s, m) {
+                                        Some(up) => trend_arrow(ui, up),
+                                        None => ui.label(RichText::new("≈").color(MUTED).size(13.0).strong()),
+                                    };
+                                    label.union(mark).on_hover_text(mmr_tooltip(s, m));
                                 }
                             }
                             if let Some(left) = rank::decay_days_left(s, store::now()).filter(|d| *d <= DECAY_WARN_DAYS) {
@@ -1844,11 +1856,8 @@ fn account_card(
                                     1..=3 => (format!("Decay in {left}d"), Color32::from_rgb(230, 110, 110)),
                                     _ => (format!("Decay in {left}d"), Color32::from_rgb(230, 175, 80)),
                                 };
+                                ui.label(RichText::new("·").color(MUTED).size(12.0));
                                 ui.label(RichText::new(text).color(color).size(12.0).strong());
-                            }
-                            if !s.form.is_empty() {
-                                ui.add_space(2.0);
-                                form_dots(ui, &s.form);
                             }
                         }
                     });
