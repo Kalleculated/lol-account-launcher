@@ -93,6 +93,48 @@ code{font:500 .92em Consolas,monospace;background:#1a1c2a;border-radius:5px;padd
 footer{border-top:1px solid var(--line);color:var(--muted);font-size:14px;padding-block:28px}
 footer .wrap{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-between}
 footer a{color:var(--muted)}
+footer a:hover{color:var(--ink)}
+/* motion: sections fade up as they scroll in (only when the script runs) */
+.js .rv{opacity:0;translate:0 16px}
+.rv{transition:opacity .6s ease var(--d,0s),translate .6s ease var(--d,0s)}
+.js .rv.in{opacity:1;translate:none}
+/* hover */
+.links a{position:relative;transition:color .2s}
+.links a::after{content:"";position:absolute;left:0;right:0;bottom:-4px;height:1px;background:var(--accent);transform:scaleX(0);transition:transform .25s ease}
+.links a:hover::after{transform:scaleX(1)}
+.brand img{transition:filter .3s}
+.brand:hover img{filter:drop-shadow(0 0 8px rgba(139,140,248,.55))}
+.btn{transition:background .2s,border-color .2s,box-shadow .25s,transform .2s}
+.btn.pri:hover{box-shadow:0 6px 24px -6px rgba(139,140,248,.7)}
+.btn.sec:hover{background:#171a27}
+.btn:active{transform:translateY(1px)}
+.feat{position:relative;overflow:hidden;transition:transform .25s ease,border-color .25s,box-shadow .25s,opacity .6s ease var(--d,0s),translate .6s ease var(--d,0s)}
+.feat::before{content:"";position:absolute;inset:0;background:radial-gradient(240px circle at var(--mx,50%) var(--my,0%),rgba(139,140,248,.15),transparent 70%);opacity:0;transition:opacity .3s;pointer-events:none}
+.feat>*{position:relative}
+.feat svg{transition:transform .25s ease,filter .25s}
+.feat:hover{border-color:#3a3d66;box-shadow:0 14px 36px -18px rgba(139,140,248,.45)}
+.feat:hover::before{opacity:1}
+.feat:hover svg{transform:scale(1.12);filter:drop-shadow(0 0 6px rgba(139,140,248,.6))}
+.frame{transition:transform .35s ease,border-color .35s,box-shadow .35s}
+.shot::before{transition:opacity .35s;opacity:.85}
+.shot:hover::before{opacity:1}
+.shot:hover .frame{border-color:#3c3f68;box-shadow:0 30px 70px -22px rgba(0,0,0,.85),0 0 0 1px rgba(139,140,248,.12),0 0 40px -10px rgba(139,140,248,.35)}
+tbody tr{transition:background .2s}
+tbody tr:hover{background:rgba(139,140,248,.05)}
+tbody td:first-child{transition:color .2s}
+tbody tr:hover td:first-child{color:var(--accent2)}
+.steps li::before{transition:background .25s,color .25s,box-shadow .25s,transform .25s}
+.steps li:hover::before{background:var(--accent);color:#11122a;box-shadow:0 0 18px -2px rgba(139,140,248,.6);transform:scale(1.06)}
+.steps h3{transition:color .2s}
+.steps li:hover h3{color:var(--accent2)}
+.faq>div{padding:16px 18px;margin:-16px -18px;border:1px solid transparent;border-radius:12px;transition:background .25s,border-color .25s,opacity .6s ease var(--d,0s),translate .6s ease var(--d,0s)}
+.faq>div:hover{background:var(--card);border-color:var(--line)}
+.faq h3{transition:color .2s}
+.faq>div:hover h3{color:var(--accent2)}
+.close img{transition:transform .4s ease,filter .4s}
+.close img:hover{transform:rotate(-6deg) scale(1.06);filter:drop-shadow(0 0 14px rgba(139,140,248,.55))}
+@media(hover:hover){.btn.pri:hover,.feat:hover{transform:translateY(-3px)}.shot:hover .frame{transform:translateY(-4px)}}
+@media(prefers-reduced-motion:reduce){*,::before,::after{transition:none!important}.js .rv{opacity:1;translate:none}.feat:hover,.btn.pri:hover,.shot:hover .frame,.close img:hover,.steps li:hover::before,.feat:hover svg{transform:none}}
 @media(max-width:960px){.links{display:none}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
 @media(max-width:800px){.hero,.split{grid-template-columns:minmax(0,1fr)}.faq{grid-template-columns:minmax(0,1fr)}}
 @media(max-width:560px){.grid{grid-template-columns:minmax(0,1fr)}nav .ver{display:none}.tag{display:none}.cta .btn{flex:1 1 100%;justify-content:center}td:first-child{white-space:normal}th,td{padding:10px 6px}}
@@ -212,6 +254,30 @@ footer a{color:var(--muted)}
 </footer>
 
 <script>
+{
+  // Fade sections up as they scroll in, a little staggered within each group.
+  if ("IntersectionObserver" in window && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+    const items = document.querySelectorAll("main h2, main h2 + .lead, .feat, .steps li, .faq > div, #security .scroll, #start .shot");
+    const seen = new IntersectionObserver(entries => {
+      for (const e of entries) if (e.isIntersecting) { e.target.classList.add("in"); seen.unobserve(e.target); }
+    }, { rootMargin: "0px 0px -8% 0px" });
+    items.forEach(el => {
+      const i = [...el.parentElement.children].indexOf(el);
+      el.style.setProperty("--d", Math.min(i, 5) * 70 + "ms");
+      el.classList.add("rv");
+      seen.observe(el);
+    });
+    document.documentElement.classList.add("js");
+  }
+  // A soft light on each feature card that follows the pointer.
+  document.querySelectorAll(".feat").forEach(card => {
+    card.addEventListener("pointermove", e => {
+      const r = card.getBoundingClientRect();
+      card.style.setProperty("--mx", e.clientX - r.left + "px");
+      card.style.setProperty("--my", e.clientY - r.top + "px");
+    });
+  });
+}
 {
   // Point the download buttons at the latest exe and show its version. The
   // last answer is kept, so a blocked or rate-limited request still shows it;
