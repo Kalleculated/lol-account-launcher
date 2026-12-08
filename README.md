@@ -197,10 +197,14 @@ estimate off, use Settings → Riot API key → **Estimate MMR from the last ran
   top 3 champions on its card**.
 - **Mastery across all accounts**: the trophy button in the top bar opens a summary of every
   account. It shows the total mastery points, the mastery score (all champion levels added), how
-  many champions you've played and how many accounts have mastery data. Below that is every
-  champion, with a bar split by account, the total points and the summed mastery level. Hover over
-  a champion to see each account's level and points. Search with Ctrl+F and sort by points, level,
-  number of accounts or name. Esc goes back.
+  many champions you've played and how many accounts have mastery data. Below that is a list of
+  champions, with a bar split by account, the total points and a combined mastery level: the level
+  all accounts' points together would reach on one account, by Riot's point thresholds (Marks of
+  Mastery aren't counted). Hover over a champion to see each account's own level and points. Search
+  with Ctrl+F and sort by points, level, number of accounts or name. Esc goes back.
+- The list shows champions with a combined level of 7 or higher by default. Pick
+  another level, or **Mastery: all**, from the menu next to the search; the choice is remembered.
+  Game-mode copies of champions (like the ones in Swarm) aren't counted as champions of their own.
 - Mastery is read from the League client at each login (with "Start League after login" on) and
   from the Riot API on each refresh, which costs one extra request per account. Champion names and
   icons come from CommunityDragon; the name list is cached and refreshed every 3 days.
@@ -244,8 +248,8 @@ OpenGL.
 
 Settings → Master password → Auto-lock locks the vault on its own:
 
-- **Lock after N minutes without keyboard or mouse input** (on, 15 minutes by default, 1 to 240).
-  Input anywhere on the PC counts, so the vault stays open while you play.
+- **Lock when there is no keyboard or mouse input for** 5, 10, 15 or 30 minutes, 1 or 2 hours (on,
+  15 minutes by default). Input anywhere on the PC counts, so the vault stays open while you play.
 - **Lock when Windows locks** (on by default): Win+L, or the lock screen after sleep.
 
 A login that is still running finishes first. Like Lock vault in the tray menu, auto-lock also

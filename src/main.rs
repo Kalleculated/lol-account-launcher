@@ -2451,12 +2451,19 @@ fn account_card(
                     .map(|(n, t)| links.enabled().filter_map(|s| Some((s, s.profile_url(&acc.region, n, t)?))).collect())
                     .unwrap_or_default();
                 let links_w = if sites.is_empty() { 0.0 } else { 6.0 + 32.0 * sites.len() as f32 };
-                let champs: &[vault::ChampMastery] = acc.stats.as_ref().filter(|_| show_champions).map_or(&[], |s| &s.mastery);
-                let champs = &champs[..champs.len().min(3)];
+                let champs: Vec<&vault::ChampMastery> = acc
+                    .stats
+                    .as_ref()
+                    .filter(|_| show_champions)
+                    .map_or(&[][..], |s| &s.mastery)
+                    .iter()
+                    .filter(|c| rank::is_champion(c.champion))
+                    .take(3)
+                    .collect();
                 // Champions go only where the name and rank line keep 260 px.
                 let champs_w = if champs.is_empty() { 0.0 } else { 10.0 + CHAMP_CHIP * champs.len() as f32 };
                 let base_w = ui.available_width() - 34.0 - 34.0 - 88.0 - links_w - 8.0;
-                let champs = if base_w - champs_w >= 260.0 { champs } else { &[] };
+                let champs = if base_w - champs_w >= 260.0 { champs } else { Vec::new() };
                 let text_w = (base_w - if champs.is_empty() { 0.0 } else { champs_w }).max(90.0);
 
                 ui.vertical(|ui| {
@@ -3227,17 +3234,26 @@ impl App {
                     });
                     ui.add_space(10.0);
                     field_label(ui, "Auto-lock");
-                    ui.horizontal(|ui| {
-                        changed |= ui.checkbox(&mut s.auto_lock, "Lock after").changed();
-                        changed |= ui
-                            .add_enabled(
-                                s.auto_lock,
-                                egui::DragValue::new(&mut s.auto_lock_mins).range(1..=240).speed(0.2),
-                            )
-                            .changed();
-                        ui.label(RichText::new(if s.auto_lock_mins == 1 { "minute" } else { "minutes" }).color(TEXT));
-                        ui.label(RichText::new("without keyboard or mouse input").color(MUTED));
+                    changed |= ui.checkbox(&mut s.auto_lock, "Lock when there is no keyboard or mouse input for").changed();
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.add_space(24.0); // under the checkbox's text
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        let mut presets = vec![5, 10, 15, 30, 60, 120];
+                        // A time set before the presets existed stays selectable.
+                        if !presets.contains(&s.auto_lock_mins) {
+                            presets.push(s.auto_lock_mins);
+                            presets.sort_unstable();
+                        }
+                        for mins in presets {
+                            let label = if mins % 60 == 0 { format!("{} h", mins / 60) } else { format!("{mins} min") };
+                            if choice_chip(ui, s.auto_lock, s.auto_lock_mins == mins, &label).clicked() {
+                                s.auto_lock_mins = mins;
+                                changed = true;
+                            }
+                        }
                     });
+                    ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.lock_with_windows, "Lock when Windows locks (Win+L, sleep)").changed();
                     ui.label(
                         RichText::new(
@@ -4785,6 +4801,27 @@ fn write_demo_vault() {
             ..Default::default()
         });
     }
+    // DEMO_EXTRA=14 adds that many more accounts, to preview a long list.
+    let extra: usize = std::env::var("DEMO_EXTRA").ok().and_then(|n| n.parse().ok()).unwrap_or(0);
+    const NAMES: [&str; 8] = ["Glass Cannon", "Tidecaller", "Mid Or Feed", "Ember Fox", "Night Owl", "Stonewall", "Blue Buff", "Ward Hoarder"];
+    for k in 0..extra {
+        let name = format!("{} {}#EUW", NAMES[k % NAMES.len()], k / NAMES.len() + 1);
+        let mut mastery = demo_champs(k % 4);
+        for m in &mut mastery {
+            m.points = m.points * (k as u64 % 5 + 2) / 4;
+        }
+        c.upsert(VaultAccount {
+            id: format!("extra{k}"),
+            riot_id: name.clone(),
+            label: name,
+            username: format!("extra{k}"),
+            password: "not-a-real-password".into(),
+            region: "EUW".into(),
+            updated_at: now,
+            stats: Some(RankStats { profile_icon: 29, level: 30 + k as u32, checked_at: now, mastery, ..Default::default() }),
+            ..Default::default()
+        });
+    }
     let key = VaultKey::create("demo-password").unwrap();
     vault::write_file(&store::vault_file(&dir), &vault::encrypt(&c, &key).unwrap()).unwrap();
     // Goes to the separate demo credential namespace (LOLVAULT_DATA_DIR is set).
@@ -4878,6 +4915,24 @@ fn ctrl_clicked(i: &egui::InputState) -> bool {
     i.events.iter().any(|e| {
         matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } if modifiers.command)
     }) || (i.modifiers.command && i.pointer.primary_clicked())
+}
+
+/// One option of a row of choices, such as the auto-lock times. Dimmed when not `enabled`.
+fn choice_chip(ui: &mut egui::Ui, enabled: bool, selected: bool, text: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), egui::FontId::proportional(12.5), Color32::PLACEHOLDER);
+    let size = Vec2::new((galley.size().x + 24.0).max(56.0), 28.0);
+    let sense = if enabled { egui::Sense::click() } else { egui::Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let (fill, stroke, color) = match (selected, resp.hovered() && enabled) {
+        (true, _) => (ACCENT.gamma_multiply(0.18), ACCENT, TEXT),
+        (false, true) => (CHIP_HOVER, BORDER, TEXT),
+        (false, false) => (CHIP, BORDER, MUTED),
+    };
+    let fade = if enabled { 1.0 } else { 0.45 };
+    let p = ui.painter();
+    p.rect(rect, egui::CornerRadius::same(8), fill.gamma_multiply(fade), egui::Stroke::new(1.0, stroke.gamma_multiply(fade)), egui::StrokeKind::Inside);
+    p.galley(rect.center() - galley.size() / 2.0, galley, color.gamma_multiply(fade));
+    if enabled { resp.on_hover_cursor(egui::CursorIcon::PointingHand) } else { resp }
 }
 
 /// One numbered step of the setup guide, with a button that opens its page.

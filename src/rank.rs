@@ -114,15 +114,21 @@ pub fn parse_client_form(history: &Value) -> Vec<FormGame> {
     games
 }
 
-/// Champion mastery, most points first. The Riot API and the League client answer with the
-/// same fields (the client sometimes wraps the list in `masteries`).
+/// Real champions. Game-mode copies (ids 60001 and up, e.g. for Swarm) can have mastery
+/// entries too, but they are not champions of their own.
+pub fn is_champion(id: u32) -> bool {
+    (1..10_000).contains(&id)
+}
+
+/// Champion mastery of real champions, most points first. The Riot API and the League client
+/// answer with the same fields (the client sometimes wraps the list in `masteries`).
 pub fn parse_mastery(v: &Value) -> Vec<ChampMastery> {
     let list = v.as_array().or_else(|| v["masteries"].as_array());
     let mut out: Vec<ChampMastery> = list
         .into_iter()
         .flatten()
         .filter_map(|m| {
-            let champion = m["championId"].as_u64().filter(|&id| id > 0)? as u32;
+            let champion = u32::try_from(m["championId"].as_u64()?).ok().filter(|&id| is_champion(id))?;
             let points = m["championPoints"].as_u64().unwrap_or(0);
             (points > 0).then(|| ChampMastery { champion, level: m["championLevel"].as_u64().unwrap_or(0) as u32, points })
         })
@@ -642,7 +648,8 @@ mod tests {
             {"championId": 1, "championLevel": 5, "championPoints": 20000},
             {"championId": 2, "championLevel": 12, "championPoints": 150000},
             {"championId": 3, "championLevel": 1, "championPoints": 0},
-            {"championId": -1, "championLevel": 1, "championPoints": 50}
+            {"championId": -1, "championLevel": 1, "championPoints": 50},
+            {"championId": 60001, "championLevel": 2, "championPoints": 4000}
         ]);
         let m = parse_mastery(&api);
         assert_eq!(m.iter().map(|c| c.champion).collect::<Vec<_>>(), [2, 1]);

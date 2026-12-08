@@ -73,6 +73,8 @@ pub struct Settings {
     pub auto_lock_mins: u32,
     /// Lock the vault when Windows locks.
     pub lock_with_windows: bool,
+    /// The mastery page lists champions from this level up (highest level on any account); 0 = all.
+    pub mastery_min_level: u32,
 }
 
 impl Default for Settings {
@@ -94,6 +96,7 @@ impl Default for Settings {
             auto_lock: true,
             auto_lock_mins: 15,
             lock_with_windows: true,
+            mastery_min_level: 7,
         }
     }
 }
