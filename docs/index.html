@@ -1,0 +1,228 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Warded</title>
+<meta name="description" content="Warded keeps your League of Legends accounts in one encrypted vault, logs you in with one click and shows each account's rank, LP history and recent games. Free and open source for Windows.">
+<meta property="og:title" content="Warded: account vault for League of Legends">
+<meta property="og:description" content="One encrypted vault for all your League accounts. One-click login, ranks, LP history and recent games on every card.">
+<meta property="og:image" content="https://kalleculated.github.io/warded/img/main.png">
+<link rel="icon" href="img/icon.png">
+<style>
+/* VOICE everyday product page for League players
+   IDEA the app itself: same night-blue ground, lavender accent, card rows and font as Warded
+   PICTURE the real app window with an open account card, lit from behind like the lock screen
+   COLOUR ground #0b0c12, panels #12141e, ink #eaecf4, lavender #8b8cf8, gold #d6b26a for rank detail
+   TYPE Plus Jakarta Sans (the app's font), semibold for display, medium for text
+   LAYOUT laptop: title column left, window right; phone: title, window, buttons stacked */
+@font-face{font-family:Jakarta;src:url(fonts/PlusJakartaSans-Medium.ttf) format("truetype");font-weight:400 500;font-display:swap}
+@font-face{font-family:Jakarta;src:url(fonts/PlusJakartaSans-SemiBold.ttf) format("truetype");font-weight:600 800;font-display:swap}
+:root{color-scheme:dark;--bg:#0b0c12;--panel:#0e0f17;--card:#12141e;--line:#212434;--ink:#eaecf4;--muted:#8a90aa;--accent:#8b8cf8;--accent2:#a0a1fc;--gold:#d6b26a;--win:#181e3c;--loss:#301620}
+*{box-sizing:border-box;min-width:0}
+html{scroll-behavior:smooth;scroll-padding-top:72px}
+body{margin:0;background:var(--bg);color:var(--ink);font:500 16px/1.6 Jakarta,"Segoe UI",system-ui,sans-serif;overflow-x:clip}
+a{color:var(--accent2)}
+img{max-width:100%;display:block}
+.wrap{max-width:1240px;margin:0 auto;padding-left:max(5vw,16px);padding-right:max(5vw,16px)}
+.band{padding-block:clamp(48px,7vw,96px)}
+h1,h2,h3{font-weight:700;letter-spacing:-.02em;line-height:1.08;margin:0}
+h2{font-size:clamp(28px,3.4vw,40px);margin-bottom:14px}
+h3{font-size:18px;letter-spacing:-.01em;margin-bottom:6px}
+p{margin:0}
+.lead{color:var(--muted);font-size:17px;max-width:62ch}
+/* nav */
+nav{position:sticky;top:0;z-index:5;background:color-mix(in srgb,var(--bg) 86%,transparent);backdrop-filter:blur(10px);border-bottom:1px solid var(--line)}
+nav .wrap{display:flex;align-items:center;gap:20px;height:64px}
+.brand{display:flex;align-items:center;gap:11px;text-decoration:none;color:var(--ink)}
+.brand img{width:34px;height:34px}
+.brand i{width:1px;height:28px;background:linear-gradient(transparent,#3a3d58,transparent)}
+.word{font-weight:700;font-size:15px;letter-spacing:.34em;margin-right:-.34em;background:linear-gradient(90deg,#f0eeff,#766cfa);-webkit-background-clip:text;background-clip:text;color:transparent}
+.ver{font-size:12px;color:var(--muted);border:1px solid var(--line);border-radius:999px;padding:1px 9px;white-space:nowrap}
+.links{display:flex;gap:22px;margin-left:auto}
+.links a{color:var(--muted);text-decoration:none;font-size:14px}
+.links a:hover{color:var(--ink)}
+.btn{display:inline-flex;align-items:center;gap:8px;height:44px;padding:0 20px;border-radius:10px;font:600 15px Jakarta,"Segoe UI",sans-serif;text-decoration:none;white-space:nowrap;border:1px solid transparent}
+.btn.pri{background:var(--accent);color:#11122a}
+.btn.pri:hover{background:var(--accent2)}
+.btn.sec{background:var(--card);border-color:var(--line);color:var(--ink)}
+.btn.sec:hover{border-color:#34385a}
+.btn svg{width:18px;height:18px}
+nav .btn{height:38px;padding:0 14px;font-size:14px}
+/* hero */
+.hero{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,7fr);gap:clamp(28px,4vw,56px);align-items:start;padding-block:clamp(40px,6vw,80px) clamp(48px,6vw,88px)}
+.hero>div:first-child{padding-top:clamp(0px,6vw,96px)}
+.hero h1{font-size:clamp(38px,5vw,60px);margin-bottom:18px}
+.hero .lead{margin-bottom:28px}
+.cta{display:flex;flex-wrap:wrap;gap:12px}
+.facts{margin-top:22px;color:var(--muted);font-size:14px}
+.shot{position:relative}
+.shot::before{content:"";position:absolute;inset:-8% -6%;background:radial-gradient(closest-side,rgba(139,140,248,.26),transparent);z-index:-1}
+.frame{border-radius:12px;overflow:hidden;border:1px solid #2a2d42;box-shadow:0 24px 60px -20px rgba(0,0,0,.8)}
+.frame img{width:calc(100% + 2px);margin:-1px}
+.note{font-size:13px;color:var(--muted);margin-top:10px;text-align:right}
+/* features */
+.alt{background:var(--panel);border-block:1px solid var(--line)}
+.grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;margin-top:36px}
+.feat{background:var(--card);border:1px solid var(--line);border-radius:12px;padding:22px}
+.feat svg{width:26px;height:26px;color:var(--accent);margin-bottom:14px}
+.feat p{color:var(--muted);font-size:15px}
+/* security */
+.split{display:grid;grid-template-columns:minmax(0,4fr) minmax(0,7fr);gap:clamp(28px,4vw,64px);align-items:start}
+.scroll{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:15px}
+th,td{text-align:left;padding:14px 12px;border-bottom:1px solid var(--line);vertical-align:top}
+th{color:var(--muted);font-weight:600;font-size:13px}
+td:first-child{font-weight:600;white-space:nowrap}
+td:last-child{color:var(--muted)}
+code{font:500 .92em Consolas,monospace;background:#1a1c2a;border-radius:5px;padding:1px 6px;overflow-wrap:anywhere}
+/* steps */
+.steps{list-style:none;margin:28px 0 0;padding:0;display:grid;gap:22px;counter-reset:s}
+.steps li{display:grid;grid-template-columns:36px minmax(0,1fr);gap:14px;counter-increment:s}
+.steps li::before{content:counter(s);display:grid;place-items:center;width:36px;height:36px;border-radius:50%;background:var(--win);color:var(--accent2);font-weight:700}
+.steps p{color:var(--muted);font-size:15px}
+/* faq */
+.faq{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 48px;margin-top:32px}
+.faq p{color:var(--muted);font-size:15px}
+/* closing */
+.close{text-align:center;background:radial-gradient(60% 120% at 50% 0%,rgba(139,140,248,.16),transparent),var(--panel);border-top:1px solid var(--line)}
+.close .cta{justify-content:center;margin-top:24px}
+.close img{width:72px;height:72px;margin:0 auto 18px}
+footer{border-top:1px solid var(--line);color:var(--muted);font-size:14px;padding-block:28px}
+footer .wrap{display:flex;flex-wrap:wrap;gap:10px 28px;justify-content:space-between}
+footer a{color:var(--muted)}
+@media(max-width:960px){.links{display:none}.grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+@media(max-width:800px){.hero,.split{grid-template-columns:minmax(0,1fr)}.faq{grid-template-columns:minmax(0,1fr)}.hero>div:first-child{padding-top:0}}
+@media(max-width:560px){.grid{grid-template-columns:minmax(0,1fr)}nav .ver{display:none}.cta .btn{flex:1 1 100%;justify-content:center}td:first-child{white-space:normal}th,td{padding:10px 6px}}
+</style>
+</head>
+<body>
+<nav>
+  <div class="wrap">
+    <a class="brand" href="#top"><img src="img/icon.png" alt=""><i></i><span class="word">WARDED</span></a>
+    <span class="ver" id="ver">Windows</span>
+    <div class="links"><a href="#features">Features</a><a href="#security">Security</a><a href="#start">Getting started</a><a href="#faq">FAQ</a><a href="https://github.com/Kalleculated/warded">GitHub</a></div>
+    <a class="btn pri dl" href="https://github.com/Kalleculated/warded/releases/latest">Download</a>
+  </div>
+</nav>
+
+<main id="top">
+  <section class="wrap hero">
+    <div>
+      <h1>All your League accounts in one vault</h1>
+      <p class="lead">Warded stores your accounts encrypted on your PC, logs you into the Riot Client with one click and shows every account's rank, LP history and last games on its card.</p>
+      <div class="cta">
+        <a class="btn pri dl" href="https://github.com/Kalleculated/warded/releases/latest"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11m-5-5 5 5 5-5M5 20h14"/></svg><span id="dlLabel">Download for Windows</span></a>
+        <a class="btn sec" href="https://github.com/Kalleculated/warded"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 2a10 10 0 0 0-3.16 19.49c.5.09.68-.22.68-.48v-1.7c-2.78.6-3.37-1.34-3.37-1.34-.45-1.16-1.1-1.47-1.1-1.47-.9-.62.07-.6.07-.6 1 .07 1.53 1.03 1.53 1.03.9 1.52 2.34 1.08 2.91.83.09-.65.35-1.09.63-1.34-2.22-.25-4.55-1.11-4.55-4.94 0-1.09.39-1.98 1.03-2.68-.1-.25-.45-1.27.1-2.64 0 0 .84-.27 2.75 1.02a9.6 9.6 0 0 1 5 0c1.91-1.3 2.75-1.02 2.75-1.02.55 1.37.2 2.39.1 2.64.64.7 1.03 1.59 1.03 2.68 0 3.84-2.34 4.68-4.57 4.93.36.31.68.92.68 1.85v2.75c0 .27.18.58.69.48A10 10 0 0 0 12 2Z"/></svg>Source on GitHub</a>
+      </div>
+      <p class="facts">Free and open source under the MIT license. Windows 10 and 11, 64-bit. Nothing to install.</p>
+    </div>
+    <div class="shot">
+      <div class="frame"><img src="img/main.png" width="1300" height="1046" alt="Warded's main window: pinned accounts with rank and LP, one card open with its LP chart and the last five Solo/Duo games"></div>
+      <p class="note">Demo accounts, not real players.</p>
+    </div>
+  </section>
+
+  <section class="band alt" id="features">
+    <div class="wrap">
+      <h2>What it does</h2>
+      <p class="lead">Built for people who play on more than one account and are tired of typing passwords into the Riot Client.</p>
+      <div class="grid">
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M7 4v16l11-8z"/></svg><h3>One-click login</h3><p>Warded closes the old session, starts the Riot Client and fills in your login in the background, so you can keep working in another window. League starts once you're in.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="10" width="16" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></svg><h3>Encrypted vault</h3><p>Usernames and passwords sit in one file, encrypted with your master password. Tick "Remember on this PC" and you type it once per PC.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12a8 8 0 0 1 14-5.3M20 12a8 8 0 0 1-14 5.3"/><path d="M18 3v4h-4M6 21v-4h4"/></svg><h3>Sync between PCs</h3><p>Keep the vault in a private GitHub repo and every change syncs on its own. GitHub only ever gets the encrypted file.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16M7 16V9m5 7V5m5 11v-5"/></svg><h3>Ranks on every card</h3><p>Solo/Duo and Flex rank, LP, win rate and the last five games, read from the League client at login or refreshed for all accounts with a Riot API key.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l5-5 4 3 8-8"/><path d="M15 7h5v5"/></svg><h3>LP history and decay</h3><p>A chart with tier borders, your peak and the LP won or lost in the last 7 and 30 days. Diamond and above get a countdown before decay starts.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8"/><path d="M12 12l4-3"/><path d="M12 4v2M20 12h-2M6 12H4"/></svg><h3>MMR estimate</h3><p>The average current rank of the players in your last five ranked games, with an arrow when it sits a division or more above or below your rank.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="14" width="18" height="6" rx="1.5"/><path d="M15 17h2M12 3v8m-3-3 3 3 3-3"/></svg><h3>Tray and quick login</h3><p>Log into a pinned or recent account straight from the tray menu. Warded can start with Windows and stay out of the way.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z"/><path d="M14 3v5h5M9 13h6M9 17h4"/></svg><h3>Bulk import</h3><p>Paste a list or open a text file. Warded reads <code>user:pass</code> lines, CSV and labelled blocks, and lets you check every account before saving.</p></div>
+        <div class="feat"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v6c0 4-3 7.5-7 9-4-1.5-7-5-7-9V6z"/><path d="M9 12l2 2 4-4"/></svg><h3>Checked updates</h3><p>New versions come from this repo's releases. Warded checks the download against its published SHA-256 checksum before it swaps the exe.</p></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band wrap split" id="security">
+    <div>
+      <h2>Where your data lives</h2>
+      <p class="lead">Everything stays on your PC unless you turn on GitHub sync, and even then only the encrypted vault leaves it.</p>
+    </div>
+    <div class="scroll">
+      <table>
+        <thead><tr><th>What</th><th>Where</th></tr></thead>
+        <tbody>
+          <tr><td>Master password</td><td>Never stored. Warded derives the key with Argon2id. "Remember on this PC" keeps that key in Windows Credential Manager.</td></tr>
+          <tr><td>Accounts and passwords</td><td>One vault file encrypted with XChaCha20-Poly1305, in <code>%APPDATA%\LolAccountLauncher\config</code>.</td></tr>
+          <tr><td>GitHub token</td><td>Windows Credential Manager. Not in the repo, not in the settings file.</td></tr>
+          <tr><td>Riot API key</td><td>Windows Credential Manager on this PC only. Never synced or backed up.</td></tr>
+          <tr><td>Copied passwords</td><td>Kept out of the Windows clipboard history and cleared after 30 seconds.</td></tr>
+          <tr><td>Backups</td><td>Encrypted <code>.lolvault</code> files with the same master password.</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section class="band alt" id="start">
+    <div class="wrap split">
+      <div>
+        <h2>Getting started</h2>
+        <p class="lead">Warded walks you through setup the first time you open it. These are the same steps, so you know what to expect.</p>
+        <ol class="steps">
+          <li><div><h3>Download and run it</h3><p>Get <code>Warded-vX.exe</code> from the latest release. It isn't code-signed yet, so SmartScreen may ask once: click More info, then Run anyway.</p></div></li>
+          <li><div><h3>Create your vault</h3><p>Pick a master password. It can't be recovered, so keep it somewhere safe.</p></div></li>
+          <li><div><h3>Add your accounts</h3><p>One at a time, or import a whole list. The Riot ID fills itself in after the first login.</p></div></li>
+          <li><div><h3>Optional extras</h3><p>Connect a private GitHub repo to sync between PCs, and paste a Riot API key to refresh every rank at once. You can skip both.</p></div></li>
+        </ol>
+      </div>
+      <div class="shot">
+        <div class="frame"><img src="img/unlock.png" width="900" height="640" alt="Warded's unlock screen asking for the master password" loading="lazy"></div>
+      </div>
+    </div>
+  </section>
+
+  <section class="band wrap" id="faq">
+    <h2>Questions</h2>
+    <div class="faq">
+      <div><h3>Is this allowed by Riot?</h3><p>Warded isn't made or endorsed by Riot Games. It types your login into the official Riot Client for you and reads ranks through Riot's public API. Use it at your own risk.</p></div>
+      <div><h3>Do I need a Riot API key?</h3><p>No. Without one, ranks update each time you log in through Warded. A key lets you refresh all accounts at once and turns on the MMR estimate.</p></div>
+      <div><h3>What if I forget my master password?</h3><p>Then the vault can't be opened, including synced and backed-up copies. Nobody can reset it, which is the point of the encryption.</p></div>
+      <div><h3>Does it work with 2FA?</h3><p>Yes. You still type the code into the Riot Client. Warded tells you when Riot is waiting for it and carries on once it's in.</p></div>
+      <div><h3>Why does Windows warn me?</h3><p>The exe isn't code-signed, so SmartScreen doesn't know it yet. The source is on GitHub and every release is built there by GitHub Actions.</p></div>
+      <div><h3>Can I build it myself?</h3><p>Yes. Install Rust and run <code>cargo build --release</code>. The binary ends up in <code>target\release\warded.exe</code>.</p></div>
+    </div>
+  </section>
+
+  <section class="band close">
+    <div class="wrap">
+      <img src="img/icon.png" alt="">
+      <h2>Stop typing passwords</h2>
+      <p class="lead" style="margin:0 auto">One download, no installer, no account to create.</p>
+      <div class="cta"><a class="btn pri dl" href="https://github.com/Kalleculated/warded/releases/latest">Download Warded</a><a class="btn sec" href="https://github.com/Kalleculated/warded#readme">Read the full guide</a></div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap">
+    <span>Warded is not affiliated with or endorsed by Riot Games. League of Legends is a trademark of Riot Games, Inc.</span>
+    <span><a href="https://github.com/Kalleculated/warded/blob/main/LICENSE">MIT license</a> &nbsp; <a href="https://github.com/Kalleculated/warded/issues">Report a problem</a></span>
+  </div>
+</footer>
+
+<script>
+{
+  // Point the download buttons at the latest exe and show its version.
+  fetch("https://api.github.com/repos/Kalleculated/warded/releases/latest")
+    .then(r => r.ok ? r.json() : Promise.reject(r.status))
+    .then(rel => {
+      const exe = (rel.assets || []).find(a => /^Warded-.*\.exe$/i.test(a.name));
+      if (!exe) return;
+      const mb = (exe.size / 1048576).toFixed(1);
+      document.querySelectorAll("a.dl").forEach(a => { a.href = exe.browser_download_url; });
+      document.getElementById("ver").textContent = String(rel.tag_name || "");
+      document.getElementById("dlLabel").textContent = "Download " + String(rel.tag_name || "") + " (" + mb + " MB)";
+    })
+    .catch(() => {});
+}
+</script>
+</body>
+</html>
