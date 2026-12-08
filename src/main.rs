@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod icons;
+mod import;
 mod instance;
 mod links;
 mod rank;
@@ -122,6 +123,31 @@ struct SettingsUi {
     shown: bool,
 }
 
+/// The bulk import page: the pasted text, then the accounts found in it.
+#[derive(Default)]
+struct ImportUi {
+    text: String,
+    rows: Vec<ImportRow>,
+    /// Showing the review list (false: the text box).
+    reviewing: bool,
+    show_passwords: bool,
+    msg: String,
+}
+
+struct ImportRow {
+    pick: bool,
+    found: import::Found,
+    /// Already in the vault, or earlier in the list.
+    dup: bool,
+}
+
+impl ImportRow {
+    /// Has what an account needs to be saved.
+    fn usable(&self) -> bool {
+        !self.found.username.trim().is_empty() && !self.found.password.is_empty()
+    }
+}
+
 /// A rank lookup finished (from the client after a login, or from the API).
 struct RankResult {
     id: String,
@@ -187,6 +213,8 @@ struct App {
     form: Option<Form>,
     form_open: bool,
     show_settings: bool,
+    /// The bulk import page, shown in place of the list while Some.
+    import_ui: Option<ImportUi>,
     settings_ui: SettingsUi,
     confirm_delete: Option<String>,
     /// A game is running: ask before closing it to switch to this account.
@@ -235,6 +263,7 @@ impl App {
             form: None,
             form_open: false,
             show_settings: false,
+            import_ui: None,
             settings_ui: SettingsUi::default(),
             confirm_delete: None,
             confirm_switch: None,
@@ -495,6 +524,7 @@ impl App {
         self.confirm_switch = None;
         self.show_settings = false;
         self.settings_ui = SettingsUi::default();
+        self.import_ui = None;
         self.gate = Gate { remember: true, ..Default::default() };
         self.screen = Some(Screen::Unlock);
         self.sync_due = None;
@@ -1307,6 +1337,7 @@ impl eframe::App for App {
                                 } else {
                                     self.form = None;
                                     self.form_open = false;
+                                    self.import_ui = None;
                                     self.show_settings = true;
                                 }
                             }
@@ -1346,6 +1377,7 @@ impl eframe::App for App {
                             ui.add_space(4.0);
                             if accent_button(ui, Glyph::Plus, "Add account", true).clicked() {
                                 self.form = Some(Form { region: "EUW".into(), ..Default::default() });
+                                self.import_ui = None;
                                 self.form_open = true;
                                 self.show_settings = false;
                                 self.settings_ui = SettingsUi::default();
@@ -1407,6 +1439,13 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
                 .show(ui, |ui| self.settings_page(ui));
+            self.dialogs(&ctx);
+            return;
+        }
+        if self.import_ui.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+                .show(ui, |ui| self.import_page(ui));
             self.dialogs(&ctx);
             return;
         }
@@ -2521,6 +2560,7 @@ impl App {
         let editing = form.id.is_some();
         let mut save = false;
         let mut cancel = window_header(ui, if editing { "Edit account" } else { "Add account" });
+        let mut bulk = false;
         ui.add_space(6.0);
 
         egui::ScrollArea::vertical().auto_shrink([false, true]).show(ui, |ui| {
@@ -2564,11 +2604,24 @@ impl App {
                     cancel = true;
                 }
             });
+            if !editing {
+                ui.add_space(18.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Have a list?").color(MUTED));
+                    bulk = ui.link("Import several accounts at once").clicked();
+                });
+            }
         });
         if !popup_open && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
             save = true;
         }
         // While sliding out the panel only shows, it doesn't act.
+        if bulk && open {
+            self.form = None;
+            self.form_open = false;
+            self.import_ui = Some(ImportUi::default());
+            return false;
+        }
         if save && open {
             self.save_form();
         }
@@ -2825,6 +2878,182 @@ impl App {
             self.show_settings = false;
             self.settings_ui = SettingsUi::default();
         }
+    }
+
+    /// The bulk import page: paste a list or open a file, then review what was
+    /// found and import the ticked accounts.
+    fn import_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut back = page_title(ui, "Import accounts");
+        let mut find = false;
+        let mut open_file = false;
+        let mut save = false;
+        let Some(iu) = self.import_ui.as_mut() else { return };
+
+        if !iu.reviewing {
+            ui.label(
+                RichText::new(
+                    "Paste your account list or open a text file. Any layout works: user:pass lines, CSV, \
+                     \"Username: …\" blocks, or values on their own lines. You check everything before it is saved, \
+                     and nothing leaves this computer.",
+                )
+                .color(MUTED),
+            );
+            ui.add_space(8.0);
+            if !iu.msg.is_empty() {
+                ui.label(RichText::new(&iu.msg).color(DANGER));
+                ui.add_space(4.0);
+            }
+            let h = (ui.available_height() - 52.0).max(120.0);
+            egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut iu.text)
+                        .hint_text("For example:\n\nalpha01:secret1\nbravo02----secret2----EUW\n\nUsername: charlie03\nPassword: secret3")
+                        .font(egui::TextStyle::Monospace)
+                        .desired_width(f32::INFINITY)
+                        .min_size(Vec2::new(0.0, h))
+                        .margin(Margin::same(10)),
+                );
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if ui.add_enabled(!iu.text.trim().is_empty(), primary_button("Find accounts")).clicked() {
+                    find = true;
+                }
+                if ui.add(secondary_button("Open file…")).clicked() {
+                    open_file = true;
+                }
+            });
+        } else {
+            let found = iu.rows.len();
+            let picked = iu.rows.iter().filter(|r| r.pick).count();
+            ui.horizontal(|ui| {
+                let unsure = iu.rows.iter().filter(|r| r.dup || !r.found.doubts.is_empty()).count();
+                let mut text = format!("Found {found} account{}.", if found == 1 { "" } else { "s" });
+                if unsure > 0 {
+                    text += &format!(" Check the {unsure} marked ⚠ before ticking them.");
+                }
+                ui.label(RichText::new(text).color(MUTED));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.checkbox(&mut iu.show_passwords, "Show passwords");
+                });
+            });
+            ui.add_space(6.0);
+            let h = (ui.available_height() - 52.0).max(120.0);
+            let show = iu.show_passwords;
+            egui::ScrollArea::vertical().max_height(h).auto_shrink([false, false]).show(ui, |ui| {
+                ui.set_width(ui.available_width() - 8.0);
+                for (i, r) in iu.rows.iter_mut().enumerate() {
+                    import_row(ui, i, r, show);
+                    ui.add_space(6.0);
+                }
+            });
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let label = format!("Import {picked} account{}", if picked == 1 { "" } else { "s" });
+                if ui.add_enabled(picked > 0, primary_button(&label)).clicked() {
+                    save = true;
+                }
+                if ui.add(secondary_button("Back to text")).clicked() {
+                    iu.reviewing = false;
+                }
+                ui.add_space(6.0);
+                if ui.link("Tick all usable").clicked() {
+                    for r in &mut iu.rows {
+                        r.pick = r.usable();
+                    }
+                }
+                if ui.link("Untick all").clicked() {
+                    for r in &mut iu.rows {
+                        r.pick = false;
+                    }
+                }
+            });
+        }
+
+        if open_file {
+            if let Some(path) = rfd::FileDialog::new()
+                .set_title("Open account list")
+                .add_filter("Text", &["txt", "csv", "tsv"])
+                .add_filter("All files", &["*"])
+                .pick_file()
+            {
+                match std::fs::read(&path) {
+                    Ok(b) if b.len() > 5_000_000 => iu.msg = "That file is too large for an account list".into(),
+                    Ok(b) => {
+                        iu.text = decode_text(&b);
+                        find = true;
+                    }
+                    Err(e) => iu.msg = format!("Could not read {}: {e}", path.display()),
+                }
+            }
+        }
+        back |= esc_pressed(&ctx);
+        if back {
+            if iu.reviewing {
+                iu.reviewing = false;
+            } else {
+                self.import_ui = None;
+            }
+        }
+        if find {
+            self.import_find();
+        }
+        if save {
+            self.import_save();
+        }
+    }
+
+    /// Read the text into the review list.
+    fn import_find(&mut self) {
+        let mut seen: std::collections::HashSet<String> = self.vault.live().map(|a| a.username.trim().to_lowercase()).collect();
+        let Some(iu) = self.import_ui.as_mut() else { return };
+        iu.rows = import::parse(&iu.text)
+            .into_iter()
+            .map(|found| {
+                let key = found.username.trim().to_lowercase();
+                let dup = !key.is_empty() && !seen.insert(key);
+                let mut r = ImportRow { pick: false, found, dup };
+                r.pick = r.usable() && !r.dup && r.found.doubts.iter().all(|d| *d == import::DOUBT_GUESSED);
+                r
+            })
+            .collect();
+        if iu.rows.is_empty() {
+            iu.msg = "No accounts found in that text".into();
+        } else {
+            iu.msg.clear();
+            iu.reviewing = true;
+            iu.show_passwords = false;
+        }
+    }
+
+    /// Add the ticked accounts to the vault.
+    fn import_save(&mut self) {
+        let Some(iu) = self.import_ui.take() else { return };
+        let mut n = 0;
+        for r in iu.rows.into_iter().filter(|r| r.pick && r.usable()) {
+            let f = r.found;
+            let username = f.username.trim().to_string();
+            let riot_id = Some(f.riot_id.trim().to_string()).filter(|id| rank::split_riot_id(id).is_some()).unwrap_or_default();
+            let label = if riot_id.is_empty() { username.clone() } else { riot_id.clone() };
+            self.vault.upsert(VaultAccount {
+                id: store::new_id(),
+                label,
+                username,
+                password: f.password,
+                region: f.region,
+                note: f.note.trim().to_string(),
+                last_used: None,
+                updated_at: store::now(),
+                deleted: false,
+                pinned: false,
+                riot_id,
+                stats: None,
+            });
+            n += 1;
+        }
+        self.persist();
+        self.set_status(Status::Ok(format!("Imported {n} account{}", if n == 1 { "" } else { "s" })));
     }
 
     fn settings_action(&mut self, action: SettingsAction, ctx: &egui::Context) {
@@ -3242,6 +3471,68 @@ fn dialog(ctx: &egui::Context, title: &'static str, size: Vec2) -> egui::Window<
         .default_pos(center)
         .fixed_size(size);
     if fresh { window.current_pos(center) } else { window }
+}
+
+/// One found account in the import review list: tick, fields, and why it may be wrong.
+fn import_row(ui: &mut egui::Ui, i: usize, r: &mut ImportRow, show_password: bool) {
+    let usable = r.usable();
+    if !usable {
+        r.pick = false;
+    }
+    let stroke = if r.pick { ACCENT.gamma_multiply(0.45) } else { BORDER };
+    egui::Frame::new()
+        .fill(if r.pick { CARD } else { PANEL })
+        .stroke(Stroke::new(1.0, stroke))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                let tip = if usable { "Import this account" } else { "Needs a username and a password" };
+                ui.add_enabled(usable, egui::Checkbox::without_text(&mut r.pick)).on_hover_text(tip);
+                let f = &mut r.found;
+                let gap = ui.spacing().item_spacing.x;
+                let w = ui.available_width() - 84.0 - gap * 3.0;
+                ui.add_sized([w * 0.3, 28.0], text_input(&mut f.username).hint_text("Username"));
+                ui.add_sized([w * 0.3, 28.0], text_input(&mut f.password).hint_text("Password").password(!show_password));
+                egui::ComboBox::from_id_salt(("import-region", i))
+                    .width(84.0)
+                    .selected_text(if f.region.is_empty() { "—" } else { &f.region })
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.region, String::new(), "—");
+                        for reg in REGIONS {
+                            ui.selectable_value(&mut f.region, reg.to_string(), *reg);
+                        }
+                    });
+                ui.add_sized([ui.available_width(), 28.0], text_input(&mut f.note).hint_text("Note"));
+            });
+            let mut why: Vec<&str> = Vec::new();
+            if r.dup {
+                why.push("Already in your vault, or twice in the list");
+            }
+            why.extend(r.found.doubts.iter().copied());
+            if !r.found.riot_id.is_empty() {
+                ui.label(RichText::new(format!("Riot ID {}", r.found.riot_id)).color(MUTED).size(12.0));
+            }
+            if !why.is_empty() {
+                ui.label(RichText::new(format!("⚠ {}", why.join(" · "))).color(GOLD).size(12.0));
+            }
+        });
+}
+
+/// A text file as a string: UTF-8 or UTF-16 (what Notepad saves as "Unicode").
+fn decode_text(b: &[u8]) -> String {
+    let utf16 = |le: bool| {
+        let units: Vec<u16> =
+            b[2..].chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match b {
+        [0xFF, 0xFE, ..] => utf16(true),
+        [0xFE, 0xFF, ..] => utf16(false),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(b).into_owned(),
+    }
 }
 
 /// Escape, unless it is closing an open dropdown.
