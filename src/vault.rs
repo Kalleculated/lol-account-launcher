@@ -84,6 +84,17 @@ pub struct RankStats {
     /// Solo/Duo rank over time, one point per change (oldest first).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub lp_history: Vec<LpPoint>,
+    /// Every champion with mastery points, most points first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub mastery: Vec<ChampMastery>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChampMastery {
+    pub champion: u32,
+    pub level: u32,
+    pub points: u64,
 }
 
 /// Points kept per account (about a season of active play).

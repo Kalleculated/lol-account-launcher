@@ -55,6 +55,8 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Start hidden in the tray.
     pub start_minimized: bool,
+    /// Each card shows the account's top three champions by mastery.
+    pub show_champions: bool,
     /// Estimate MMR from the last ranked games on rank refresh (Riot API key).
     pub show_mmr: bool,
     pub sync: SyncConfig,
@@ -66,6 +68,11 @@ pub struct Settings {
     pub click_to_expand: bool,
     /// Ids of the accounts whose card is folded out.
     pub expanded: Vec<String>,
+    /// Lock the vault after `auto_lock_mins` without keyboard or mouse input on the PC.
+    pub auto_lock: bool,
+    pub auto_lock_mins: u32,
+    /// Lock the vault when Windows locks.
+    pub lock_with_windows: bool,
 }
 
 impl Default for Settings {
@@ -77,12 +84,16 @@ impl Default for Settings {
             check_updates: true,
             close_to_tray: true,
             start_minimized: false,
+            show_champions: true,
             show_mmr: true,
             sync: SyncConfig::default(),
             links: Default::default(),
             sort: SortBy::default(),
             click_to_expand: true,
             expanded: Vec::new(),
+            auto_lock: true,
+            auto_lock_mins: 15,
+            lock_with_windows: true,
         }
     }
 }

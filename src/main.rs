@@ -1,6 +1,9 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod icons;
+mod idle;
+mod mastery;
+use mastery::MasteryUi;
 mod import;
 mod instance;
 mod links;
@@ -240,6 +243,8 @@ struct App {
     form: Option<Form>,
     form_open: bool,
     show_settings: bool,
+    /// The champion mastery totals page, shown in place of the list while Some.
+    mastery_ui: Option<MasteryUi>,
     /// The bulk import page, shown in place of the list while Some.
     import_ui: Option<ImportUi>,
     /// The first-run guide (GitHub sync, then the Riot API key), shown in place of the list while Some.
@@ -277,6 +282,8 @@ struct App {
     /// Frames until the start-in-tray hide: eframe shows the window after its
     /// first paint no matter what, so it is hidden again right after.
     hide_in: u8,
+    /// When auto-lock looks at idle time and the Windows lock next.
+    lock_check: Instant,
 }
 
 impl App {
@@ -295,6 +302,7 @@ impl App {
             form: None,
             form_open: false,
             show_settings: false,
+            mastery_ui: None,
             import_ui: None,
             setup: None,
             settings_ui: SettingsUi::default(),
@@ -319,6 +327,7 @@ impl App {
             quitting: false,
             autostart: tray::autostart_enabled(),
             hide_in: if start_hidden { 2 } else { 0 },
+            lock_check: Instant::now(),
         };
         update::cleanup_old();
         // Small icons are 16 px at 100 % scaling.
@@ -558,6 +567,7 @@ impl App {
         self.drop_undo();
         self.confirm_switch = None;
         self.show_settings = false;
+        self.mastery_ui = None;
         self.setup = None;
         self.settings_ui = SettingsUi::default();
         self.import_ui = None;
@@ -565,6 +575,30 @@ impl App {
         self.screen = Some(Screen::Unlock);
         self.sync_due = None;
         self.set_status(Status::Ok("Vault locked".into()));
+    }
+
+    /// Lock the vault after the set time without input on the PC, or when
+    /// Windows locks (both per Settings). Checked every 2 seconds; a login in
+    /// progress is left to finish first.
+    fn auto_lock(&mut self, ctx: &egui::Context) {
+        let s = &self.settings;
+        if self.key.is_none() || !(s.auto_lock || s.lock_with_windows) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= self.lock_check && !matches!(self.status(), Status::Busy(_)) {
+            self.lock_check = now + Duration::from_secs(2);
+            let locked = s.lock_with_windows && idle::session_locked();
+            let idle = if s.auto_lock { idle::idle_secs() } else { None };
+            if let Some(why) = idle::reason(idle, locked, s.auto_lock_mins, s.lock_with_windows, s.auto_lock) {
+                self.lock();
+                if self.key.is_none() {
+                    self.set_status(Status::Ok(why));
+                }
+                return;
+            }
+        }
+        ctx.request_repaint_after(Duration::from_secs(2));
     }
 
     /// Log in from the tray. Shows the window when it needs the user
@@ -882,6 +916,8 @@ impl App {
                         Err(e) => form_err = Some(format!("{riot_id} (recent games): {e:#}")),
                     }
                     s.form = form;
+                    // Extra like the form: on error the old list stays (see poll_ranks).
+                    s.mastery = api.mastery(&region, &s.puuid).unwrap_or_default();
                 }
                 // Estimated MMR from the last ranked games. On error the old one stays.
                 let mut mmr_err = None;
@@ -937,6 +973,9 @@ impl App {
                     }
                     if stats.form.is_empty() {
                         stats.form = old.map(|o| o.form.clone()).unwrap_or_default();
+                    }
+                    if stats.mastery.is_empty() {
+                        stats.mastery = old.map(|o| o.mastery.clone()).unwrap_or_default();
                     }
                     stats.lp_history = old.map(|o| o.lp_history.clone()).unwrap_or_default();
                     // Accounts from before the history existed start with their last known rank.
@@ -1404,6 +1443,7 @@ impl eframe::App for App {
         self.poll_sync();
         self.poll_update(&ctx);
         self.handle_tray(&ctx);
+        self.auto_lock(&ctx);
         if instance::show_requested() {
             self.show_window(&ctx);
         }
@@ -1501,6 +1541,19 @@ impl eframe::App for App {
                                     self.form_open = false;
                                     self.import_ui = None;
                                     self.show_settings = true;
+                                    self.mastery_ui = None;
+                                }
+                            }
+                            if glyph_button(ui, Glyph::Trophy, "Champion mastery across all accounts").clicked() {
+                                if self.mastery_ui.is_some() {
+                                    self.mastery_ui = None;
+                                } else {
+                                    self.form = None;
+                                    self.form_open = false;
+                                    self.import_ui = None;
+                                    self.show_settings = false;
+                                    self.settings_ui = SettingsUi::default();
+                                    self.mastery_ui = Some(MasteryUi::default());
                                 }
                             }
                             // Update: accent "Update" pill when a newer release is known,
@@ -1542,6 +1595,7 @@ impl eframe::App for App {
                                 self.import_ui = None;
                                 self.form_open = true;
                                 self.show_settings = false;
+                                self.mastery_ui = None;
                                 self.settings_ui = SettingsUi::default();
                             }
                         }
@@ -1601,6 +1655,13 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
                 .show(ui, |ui| self.settings_page(ui));
+            self.dialogs(&ctx);
+            return;
+        }
+        if self.mastery_ui.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+                .show(ui, |ui| self.mastery_page(ui));
             self.dialogs(&ctx);
             return;
         }
@@ -1753,6 +1814,7 @@ impl eframe::App for App {
                                             busy,
                                             self.settings.launch_league,
                                             self.settings.show_mmr,
+                                            self.settings.show_champions,
                                             &self.settings.links,
                                             expanded,
                                             selected,
@@ -2316,6 +2378,7 @@ fn account_card(
     busy: bool,
     launch_league: bool,
     show_mmr: bool,
+    show_champions: bool,
     links: &links::LinkSettings,
     expanded: bool,
     selected: bool,
@@ -2388,7 +2451,13 @@ fn account_card(
                     .map(|(n, t)| links.enabled().filter_map(|s| Some((s, s.profile_url(&acc.region, n, t)?))).collect())
                     .unwrap_or_default();
                 let links_w = if sites.is_empty() { 0.0 } else { 6.0 + 32.0 * sites.len() as f32 };
-                let text_w = (ui.available_width() - 34.0 - 34.0 - 88.0 - links_w - 8.0).max(90.0);
+                let champs: &[vault::ChampMastery] = acc.stats.as_ref().filter(|_| show_champions).map_or(&[], |s| &s.mastery);
+                let champs = &champs[..champs.len().min(3)];
+                // Champions go only where the name and rank line keep 260 px.
+                let champs_w = if champs.is_empty() { 0.0 } else { 10.0 + CHAMP_CHIP * champs.len() as f32 };
+                let base_w = ui.available_width() - 34.0 - 34.0 - 88.0 - links_w - 8.0;
+                let champs = if base_w - champs_w >= 260.0 { champs } else { &[] };
+                let text_w = (base_w - if champs.is_empty() { 0.0 } else { champs_w }).max(90.0);
 
                 ui.vertical(|ui| {
                     ui.set_max_width(text_w);
@@ -2519,6 +2588,14 @@ fn account_card(
                             ui.ctx().open_url(egui::OpenUrl::new_tab(url));
                         }
                     }
+
+                    // Top champions by mastery, highest on the left.
+                    if !champs.is_empty() {
+                        ui.add_space(10.0);
+                        for c in champs.iter().rev() {
+                            champ_chip(ui, icons, c);
+                        }
+                    }
                 });
             })
             .response
@@ -2540,6 +2617,47 @@ fn account_card(
         ui.ctx().data_mut(|d| d.insert_temp(head_id, head));
     }
     action
+}
+
+/// Width of one champion on a card row, gap included.
+const CHAMP_CHIP: f32 = 32.0;
+
+/// A champion's square icon with its mastery level in a pill below; hover for points.
+fn champ_chip(ui: &mut egui::Ui, icons: &mut icons::Icons, c: &vault::ChampMastery) {
+    let (slot, resp) = ui.allocate_exact_size(Vec2::new(CHAMP_CHIP - 4.0, 34.0), egui::Sense::hover());
+    let rect = egui::Rect::from_center_size(slot.center() - Vec2::new(0.0, 3.0), Vec2::splat(26.0));
+    let ctx = ui.ctx().clone();
+    match icons.get(&ctx, icons::Icon::Champion(c.champion)).cloned() {
+        Some(tex) => {
+            egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).corner_radius(6).paint_at(ui, rect);
+        }
+        None => {
+            ui.painter().rect_filled(rect, CornerRadius::same(6), BORDER);
+        }
+    }
+    let ring = if resp.hovered() { ACCENT } else { BORDER };
+    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.0, ring), egui::StrokeKind::Outside);
+    if c.level > 0 {
+        let galley = ui.painter().layout_no_wrap(c.level.to_string(), FontId::proportional(8.5), TEXT);
+        let pill = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() + 1.0), galley.size() + Vec2::new(8.0, 1.0));
+        ui.painter().rect(pill, CornerRadius::same(6), BG, Stroke::new(1.0, BORDER), egui::StrokeKind::Inside);
+        ui.painter().galley(pill.center() - galley.size() / 2.0, galley, TEXT);
+    }
+    let name = icons.champion_name(&ctx, c.champion);
+    resp.on_hover_text(format!("{name}\nMastery {} · {} points", c.level, thousands(c.points)));
+}
+
+/// 412530 → "412,530".
+fn thousands(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// The folded-out part of a card: Solo and Flex, the LP chart, recent games, note.
@@ -3036,6 +3154,13 @@ impl App {
                         .checkbox(&mut s.click_to_expand, "Click a card to show its details (not just the arrow)")
                         .changed();
                     changed |= ui
+                        .checkbox(&mut s.show_champions, "Show each account's top 3 champions on its card")
+                        .on_hover_text(
+                            "By mastery points. Hidden on a row when the window is too narrow. \
+                             The totals across all accounts are behind the trophy button at the top.",
+                        )
+                        .changed();
+                    changed |= ui
                         .checkbox(&mut s.check_updates, format!("Check for updates on start (you have v{})", update::current()))
                         .changed();
                     if has_tray {
@@ -3100,6 +3225,28 @@ impl App {
                             action = Some(SettingsAction::Forget);
                         }
                     });
+                    ui.add_space(10.0);
+                    field_label(ui, "Auto-lock");
+                    ui.horizontal(|ui| {
+                        changed |= ui.checkbox(&mut s.auto_lock, "Lock after").changed();
+                        changed |= ui
+                            .add_enabled(
+                                s.auto_lock,
+                                egui::DragValue::new(&mut s.auto_lock_mins).range(1..=240).speed(0.2),
+                            )
+                            .changed();
+                        ui.label(RichText::new(if s.auto_lock_mins == 1 { "minute" } else { "minutes" }).color(TEXT));
+                        ui.label(RichText::new("without keyboard or mouse input").color(MUTED));
+                    });
+                    changed |= ui.checkbox(&mut s.lock_with_windows, "Lock when Windows locks (Win+L, sleep)").changed();
+                    ui.label(
+                        RichText::new(
+                            "Input anywhere on the PC counts, so playing keeps the vault open. \
+                             Locking also forgets \"Remember on this PC\" until you unlock again.",
+                        )
+                        .color(MUTED)
+                        .size(11.5),
+                    );
                 });
 
                 section(ui, 3, &mut |ui| {
@@ -3996,7 +4143,7 @@ fn page_title(ui: &mut egui::Ui, title: &str) -> bool {
 const SETTINGS_SECTIONS: [(&str, &str); 6] = [
     ("General", "Riot Client, startup and the account list"),
     ("Cloud sync", "Keep the vault in a private GitHub repo"),
-    ("Master password", "The password that unlocks the vault"),
+    ("Master password", "The password that unlocks the vault, and auto-lock"),
     ("Profile links", "Buttons next to Play that open the account on stats sites"),
     ("Riot API", "Rank refresh and MMR estimate"),
     ("Backup", "Export or import an encrypted copy of the vault"),
@@ -4075,6 +4222,8 @@ enum Glyph {
     Chevron(bool),
     /// Arrow pointing left.
     Back,
+    /// A cup on a stand (champion mastery).
+    Trophy,
     /// A tick mark.
     Check,
 }
@@ -4115,6 +4264,29 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, g: Glyph, col: Color32)
         Glyph::Back => {
             p.line_segment([c + vec2(-0.8 * r, 0.0), c + vec2(0.8 * r, 0.0)], st);
             p.add(Shape::line(vec![c + vec2(-0.1 * r, -0.7 * r), c + vec2(-0.8 * r, 0.0), c + vec2(-0.1 * r, 0.7 * r)], st));
+        }
+        Glyph::Trophy => {
+            // Cup: straight rim, sides curving into the stem.
+            let mut outline = vec![c + vec2(-0.6 * r, -0.85 * r)];
+            outline.extend((0..=12).map(|i| {
+                let a = PI * i as f32 / 12.0;
+                pos2(c.x - 0.6 * r * a.cos(), c.y - 0.85 * r + 0.9 * r * a.sin())
+            }));
+            outline.push(c + vec2(0.6 * r, -0.85 * r));
+            p.add(Shape::closed_line(outline, st));
+            // Handles.
+            for s in [-1.0, 1.0] {
+                let pts: Vec<_> = (0..=8)
+                    .map(|i| {
+                        let a = -PI / 2.0 + PI * i as f32 / 8.0;
+                        pos2(c.x + s * (0.6 * r + 0.3 * r * a.cos()), c.y - 0.55 * r + 0.3 * r * a.sin())
+                    })
+                    .collect();
+                p.add(Shape::line(pts, st));
+            }
+            // Stem and base.
+            p.line_segment([c + vec2(0.0, 0.05 * r), c + vec2(0.0, 0.65 * r)], st);
+            p.line_segment([c + vec2(-0.5 * r, 0.85 * r), c + vec2(0.5 * r, 0.85 * r)], Stroke::new(2.0, col));
         }
         Glyph::Dots => {
             for dx in [-0.75, 0.0, 0.75] {
@@ -4601,7 +4773,15 @@ fn write_demo_vault() {
             last_used: Some(now - ago_s),
             updated_at: now,
             pinned,
-            stats: Some(demo_extras(i, now, RankStats { profile_icon: icon, level, solo, checked_at: now, mmr: demo_mmr(i, now), ..Default::default() })),
+            stats: Some(demo_extras(i, now, RankStats {
+                profile_icon: icon,
+                level,
+                solo,
+                checked_at: now,
+                mmr: demo_mmr(i, now),
+                mastery: demo_champs(i),
+                ..Default::default()
+            })),
             ..Default::default()
         });
     }
@@ -4654,6 +4834,18 @@ fn demo_extras(i: usize, now: u64, mut s: RankStats) -> RankStats {
         s.decay = Some(vault::DecayBank { days: [2, 6, 20][i % 3], read_at: now - 3600 });
     }
     s
+}
+
+/// Demo champion mastery (made-up numbers), most points first.
+#[cfg(test)]
+fn demo_champs(i: usize) -> Vec<vault::ChampMastery> {
+    let all: [&[(u32, u32, u64)]; 4] = [
+        &[(103, 37, 412_530), (238, 18, 198_204), (99, 9, 87_410), (517, 7, 64_200), (84, 5, 38_900), (61, 4, 27_330), (412, 3, 18_020), (1, 2, 8_150)],
+        &[(222, 14, 151_002), (21, 8, 72_995), (412, 5, 41_380), (51, 5, 39_870), (202, 4, 26_540), (99, 2, 9_300)],
+        &[(64, 4, 28_115), (157, 2, 9_870), (103, 2, 7_420), (238, 1, 1_250)],
+        &[(412, 52, 603_117), (99, 21, 230_455), (64, 11, 119_860), (89, 9, 91_300), (222, 6, 52_040), (25, 5, 40_115), (103, 3, 19_870), (157, 2, 11_200), (1, 1, 1_420)],
+    ];
+    all[i].iter().map(|&(champion, level, points)| vault::ChampMastery { champion, level, points }).collect()
 }
 
 /// Demo MMR estimates: above, below and about the rank shown.

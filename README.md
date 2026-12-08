@@ -189,6 +189,22 @@ updating looks up all 5 games. Warded spaces out requests to stay within the dev
 rate limits, so refreshing many accounts after new games can take a few minutes. To turn the
 estimate off, use Settings → Riot API key → **Estimate MMR from the last ranked games**.
 
+### Champion mastery
+
+- **Top champions**: each card shows the account's top 3 champions by mastery points. Hover over a
+  champion for its name, mastery level and points. They hide on narrow windows so the Riot ID and
+  the profile link buttons keep their room. To hide them, turn off Settings → **Show each account's
+  top 3 champions on its card**.
+- **Mastery across all accounts**: the trophy button in the top bar opens a summary of every
+  account. It shows the total mastery points, the mastery score (all champion levels added), how
+  many champions you've played and how many accounts have mastery data. Below that is every
+  champion, with a bar split by account, the total points and the summed mastery level. Hover over
+  a champion to see each account's level and points. Search with Ctrl+F and sort by points, level,
+  number of accounts or name. Esc goes back.
+- Mastery is read from the League client at each login (with "Start League after login" on) and
+  from the Riot API on each refresh, which costs one extra request per account. Champion names and
+  icons come from CommunityDragon; the name list is cached and refreshed every 3 days.
+
 ## Updates
 
 On start, Warded checks GitHub for a newer release. You can turn this off in Settings. If there is
@@ -223,6 +239,18 @@ The window is drawn with OpenGL, which keeps memory use at about 75 MB. If OpenG
 which happens on some remote desktops and virtual machines, Warded switches to Direct3D or Vulkan
 through wgpu. That uses more memory. Set the environment variable `LOLVAULT_RENDERER=wgpu` to skip
 OpenGL.
+
+## Auto-lock
+
+Settings → Master password → Auto-lock locks the vault on its own:
+
+- **Lock after N minutes without keyboard or mouse input** (on, 15 minutes by default, 1 to 240).
+  Input anywhere on the PC counts, so the vault stays open while you play.
+- **Lock when Windows locks** (on by default): Win+L, or the lock screen after sleep.
+
+A login that is still running finishes first. Like Lock vault in the tray menu, auto-lock also
+forgets "Remember on this PC", so the next unlock needs the master password. Turn both options
+off to keep the vault open until you lock it yourself.
 
 ## Backup
 

@@ -56,11 +56,14 @@ pub struct Icons {
     /// Requested (loading, or failed — failures are not retried until restart).
     requested: HashSet<Icon>,
     loaded: Loaded,
+    /// Champion names by id, empty until loaded.
+    names: Arc<Mutex<Arc<HashMap<u32, String>>>>,
+    names_requested: bool,
 }
 
 impl Icons {
     pub fn new(dir: PathBuf) -> Self {
-        Self { dir, textures: HashMap::new(), requested: HashSet::new(), loaded: Arc::default() }
+        Self { dir, textures: HashMap::new(), requested: HashSet::new(), loaded: Arc::default(), names: Arc::default(), names_requested: false }
     }
 
     /// The texture if it is ready; otherwise starts loading it and returns None.
@@ -81,6 +84,58 @@ impl Icons {
         }
         self.textures.get(&icon)
     }
+
+    /// Champion names by id. Empty at first: the list loads in the background (from the
+    /// disk cache, refreshed from CommunityDragon every few days for new champions).
+    pub fn champion_names(&mut self, ctx: &egui::Context) -> Arc<HashMap<u32, String>> {
+        if !self.names_requested {
+            self.names_requested = true;
+            let (dir, names, ctx) = (self.dir.clone(), self.names.clone(), ctx.clone());
+            std::thread::spawn(move || {
+                if let Some(map) = load_names(&dir) {
+                    *names.lock().unwrap() = Arc::new(map);
+                    ctx.request_repaint();
+                }
+            });
+        }
+        self.names.lock().unwrap().clone()
+    }
+
+    /// A champion's name, or "Champion {id}" until the list has loaded.
+    pub fn champion_name(&mut self, ctx: &egui::Context, id: u32) -> String {
+        self.champion_names(ctx).get(&id).cloned().unwrap_or_else(|| format!("Champion {id}"))
+    }
+}
+
+fn load_names(dir: &PathBuf) -> Option<HashMap<u32, String>> {
+    const MAX_AGE: Duration = Duration::from_secs(3 * 86_400);
+    let path = dir.join("champion-summary.json");
+    let cached = std::fs::read(&path).ok();
+    let fresh = std::fs::metadata(&path).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a < MAX_AGE));
+    let parsed = |b: &[u8]| parse_names(b).filter(|m| !m.is_empty());
+    if fresh && let Some(m) = cached.as_deref().and_then(parsed) {
+        return Some(m);
+    }
+    match fetch(&format!("{CDRAGON}/rcp-be-lol-game-data/global/default/v1/champion-summary.json")).filter(|b| parsed(b).is_some()) {
+        Some(b) => {
+            let _ = std::fs::create_dir_all(dir);
+            let _ = std::fs::write(&path, &b);
+            parsed(&b)
+        }
+        // Offline: an old list is better than none.
+        None => cached.as_deref().and_then(parsed),
+    }
+}
+
+/// `[{"id": 103, "name": "Ahri", …}, …]`; id -1 is "None".
+pub fn parse_names(bytes: &[u8]) -> Option<HashMap<u32, String>> {
+    let v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    Some(
+        v.as_array()?
+            .iter()
+            .filter_map(|c| Some((u32::try_from(c["id"].as_i64()?).ok().filter(|&id| id > 0)?, c["name"].as_str()?.to_string())))
+            .collect(),
+    )
 }
 
 fn load(dir: &PathBuf, icon: &Icon) -> Option<ColorImage> {
@@ -154,6 +209,14 @@ mod tests {
     fn crest_names() {
         assert!(crest("EMERALD") == Icon::Crest("emerald".into()));
         assert!(crest("") == Icon::Crest("unranked".into()));
+    }
+
+    #[test]
+    fn champion_names_skip_none() {
+        let m = parse_names(br#"[{"id": -1, "name": "None"}, {"id": 1, "name": "Annie"}]"#).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m[&1], "Annie");
+        assert!(parse_names(b"not json").is_none());
     }
 
     /// Fetches real images from CommunityDragon: `cargo test -- --ignored`

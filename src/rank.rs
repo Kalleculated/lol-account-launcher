@@ -1,7 +1,7 @@
 //! Rank and level, read either from the running League client (right after a
 //! login, no key needed) or from Riot's public API with a personal key.
 
-use crate::vault::{DecayBank, FORM_GAMES, FormGame, LP_HISTORY_MAX, LobbyGame, LpPoint, MMR_GAMES, MmrEstimate, Rank, RankStats};
+use crate::vault::{ChampMastery, DecayBank, FORM_GAMES, FormGame, LP_HISTORY_MAX, LobbyGame, LpPoint, MMR_GAMES, MmrEstimate, Rank, RankStats};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::Value;
@@ -73,6 +73,9 @@ fn try_client(agent: &ureq::Agent, now: u64) -> Result<ClientInfo> {
     if let Ok(history) = get("/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=19") {
         info.stats.form = parse_client_form(&history);
     }
+    if let Ok(m) = get("/lol-champion-mastery/v1/local-player/champion-mastery") {
+        info.stats.mastery = parse_mastery(&m);
+    }
     Ok(info)
 }
 
@@ -109,6 +112,23 @@ pub fn parse_client_form(history: &Value) -> Vec<FormGame> {
     games.sort_by(|a, b| b.played_at.cmp(&a.played_at));
     games.truncate(FORM_GAMES);
     games
+}
+
+/// Champion mastery, most points first. The Riot API and the League client answer with the
+/// same fields (the client sometimes wraps the list in `masteries`).
+pub fn parse_mastery(v: &Value) -> Vec<ChampMastery> {
+    let list = v.as_array().or_else(|| v["masteries"].as_array());
+    let mut out: Vec<ChampMastery> = list
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            let champion = m["championId"].as_u64().filter(|&id| id > 0)? as u32;
+            let points = m["championPoints"].as_u64().unwrap_or(0);
+            (points > 0).then(|| ChampMastery { champion, level: m["championLevel"].as_u64().unwrap_or(0) as u32, points })
+        })
+        .collect();
+    out.sort_by(|a, b| b.points.cmp(&a.points).then(a.champion.cmp(&b.champion)));
+    out
 }
 
 /// `LeagueClient:pid:port:password:https`
@@ -151,6 +171,7 @@ pub fn parse_client(me: &Value, ranked: &Value, now: u64) -> Result<ClientInfo> 
             decay,
             form: Vec::new(),
             lp_history: Vec::new(),
+            mastery: Vec::new(),
         },
     })
 }
@@ -339,6 +360,13 @@ impl Api {
         Ok(parse_entries(&summoner, &entries, &puuid, now))
     }
 
+    /// Mastery of every champion the account has played (one request).
+    pub fn mastery(&self, region: &str, puuid: &str) -> Result<Vec<ChampMastery>> {
+        let platform = platform(region).context("set the account's region first")?;
+        let url = format!("https://{platform}.api.riotgames.com/lol/champion-mastery/v4/champion-masteries/by-puuid/{puuid}");
+        Ok(parse_mastery(&self.get(&url, "champion mastery")?))
+    }
+
     /// One match, cached for the life of this `Api`.
     fn game(&self, region: &str, id: &str) -> Result<Value> {
         if let Some(v) = self.matches.lock().unwrap().get(id) {
@@ -423,6 +451,7 @@ pub fn parse_entries(summoner: &Value, entries: &Value, puuid: &str, now: u64) -
         decay: None,
         form: Vec::new(),
         lp_history: Vec::new(),
+        mastery: Vec::new(),
     }
 }
 
@@ -606,6 +635,22 @@ pub fn describe(r: &Rank) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn mastery_is_sorted_and_skips_empty_entries() {
+        let api = json!([
+            {"championId": 1, "championLevel": 5, "championPoints": 20000},
+            {"championId": 2, "championLevel": 12, "championPoints": 150000},
+            {"championId": 3, "championLevel": 1, "championPoints": 0},
+            {"championId": -1, "championLevel": 1, "championPoints": 50}
+        ]);
+        let m = parse_mastery(&api);
+        assert_eq!(m.iter().map(|c| c.champion).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!((m[0].level, m[0].points), (12, 150000));
+        let client = json!({"masteries": [{"championId": 7, "championLevel": 3, "championPoints": 900}]});
+        assert_eq!(parse_mastery(&client).len(), 1);
+        assert!(parse_mastery(&Value::Null).is_empty());
+    }
 
     #[test]
     fn lockfile() {
