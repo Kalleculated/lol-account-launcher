@@ -17,6 +17,11 @@ share that key.
 
 ## Setup
 
+You don't need to follow this section by hand. Warded walks you through every step when you
+start it: after you create your vault, a setup guide takes you through GitHub sync and the Riot
+API key, with buttons that open the right pages. You can skip either step. The steps below are
+here for reference.
+
 ### 1. Create your vault (first start)
 
 1. Start `Warded.exe` and click **Create new vault**.
