@@ -231,3 +231,6 @@ OpenGL.
 ## License
 
 [MIT](LICENSE)
+
+The app's font is [Plus Jakarta Sans](https://github.com/tokotype/PlusJakartaSans) by Tokotype,
+under the SIL Open Font License 1.1 ([assets/fonts/OFL.txt](assets/fonts/OFL.txt)).

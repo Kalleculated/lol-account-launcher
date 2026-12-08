@@ -1133,7 +1133,7 @@ impl App {
                         Screen::Connect => ("Connect to GitHub", TOKEN_HELP),
                         Screen::Unlock => ("Unlock", "Enter your master password."),
                     };
-                    ui.label(RichText::new(title).size(18.0).color(TEXT).strong());
+                    ui.label(RichText::new(title).size(18.0).color(TEXT).bold());
                     ui.label(RichText::new(intro).color(MUTED).size(12.0));
                     ui.add_space(8.0);
 
@@ -1653,7 +1653,7 @@ fn brand(ui: &mut egui::Ui) {
         let t = i as f32 / n;
         let c = |k: usize| (FROM[k] + (to[k] - FROM[k]) * t).round() as u8;
         let format = egui::TextFormat {
-            font_id: FontId::proportional(19.0),
+            font_id: FontId::new(19.0, bold_family()),
             color: Color32::from_rgb(c(0), c(1), c(2)),
             extra_letter_spacing: 0.8,
             ..Default::default()
@@ -1956,7 +1956,7 @@ fn account_card(
                     let riot = (!acc.riot_id.is_empty()).then(|| rank::split_riot_id(&acc.riot_id)).flatten();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
-                        ui.add(egui::Label::new(RichText::new(riot.map_or(name, |(n, _)| n)).size(15.0).color(TEXT).strong()).truncate());
+                        ui.add(egui::Label::new(RichText::new(riot.map_or(name, |(n, _)| n)).size(15.0).color(TEXT).bold()).truncate());
                         if let Some((_, tag)) = riot {
                             ui.label(RichText::new(format!("#{tag}")).color(MUTED).size(13.0));
                         }
@@ -1987,7 +1987,7 @@ fn account_card(
                             if let Some(tex) = icons.get(&ctx, icons::crest(tier)).cloned() {
                                 ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(16.0)));
                             }
-                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).strong());
+                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).bold());
                             if let Some(r) = shown {
                                 ui.label(RichText::new(format!("{} LP", r.lp)).color(MUTED).size(12.0));
                             }
@@ -2002,7 +2002,7 @@ fn account_card(
                                 let label = ui.label(RichText::new("MMR").color(MUTED).size(11.0));
                                 crest_image(ui, icons, &r.tier, 16.0);
                                 let text = if r.division.is_empty() { rank::tier_name(&r.tier) } else { r.division.clone() };
-                                let mark = ui.label(RichText::new(text).color(color_of_tier(&r.tier)).size(12.0).strong());
+                                let mark = ui.label(RichText::new(text).color(color_of_tier(&r.tier)).size(12.0).bold());
                                 label.union(mark).on_hover_text(mmr_tooltip(s, m));
                             }
                             if let Some(left) = rank::decay_days_left(s, store::now()).filter(|d| *d <= DECAY_WARN_DAYS) {
@@ -2012,7 +2012,7 @@ fn account_card(
                                     _ => (format!("Decay in {left}d"), Color32::from_rgb(230, 175, 80)),
                                 };
                                 ui.label(RichText::new("·").color(MUTED).size(12.0));
-                                ui.label(RichText::new(text).color(color).size(12.0).strong());
+                                ui.label(RichText::new(text).color(color).size(12.0).bold());
                             }
                         }
                     });
@@ -2143,7 +2143,7 @@ fn account_details(ui: &mut egui::Ui, acc: &VaultAccount, show_mmr: bool, icons:
 }
 
 fn detail_heading(ui: &mut egui::Ui, text: &str) {
-    ui.label(RichText::new(text).color(HEADING).size(11.0).strong().extra_letter_spacing(0.5));
+    ui.label(RichText::new(text).color(HEADING).size(11.0).bold().extra_letter_spacing(0.5));
 }
 
 /// "EMERALD IV - 66 LP", "MASTER - 120 LP"
@@ -2200,11 +2200,11 @@ fn ranked_card(ui: &mut egui::Ui, s: &RankStats, show_mmr: bool, now: u64, icons
                     ui.add_space(4.0);
                     match &s.solo {
                         Some(r) => {
-                            ui.label(RichText::new(rank_caps(r)).color(color_of_tier(&r.tier)).size(17.0).strong());
+                            ui.label(RichText::new(rank_caps(r)).color(color_of_tier(&r.tier)).size(17.0).bold());
                             ui.label(RichText::new(win_loss(r)).color(MUTED).size(12.0));
                         }
                         None => {
-                            ui.label(RichText::new("UNRANKED").color(MUTED).size(17.0).strong());
+                            ui.label(RichText::new("UNRANKED").color(MUTED).size(17.0).bold());
                         }
                     }
                     if let Some(decay) = decay_text(s) {
@@ -2272,7 +2272,7 @@ fn ranked_card(ui: &mut egui::Ui, s: &RankStats, show_mmr: bool, now: u64, icons
                 detail_heading(ui, "RANKED FLEX");
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| match &s.flex {
                     Some(r) => {
-                        ui.label(RichText::new(division_lp(r)).color(color_of_tier(&r.tier)).size(13.0).strong())
+                        ui.label(RichText::new(division_lp(r)).color(color_of_tier(&r.tier)).size(13.0).bold())
                             .on_hover_text(format!("{}\n{}", rank::describe(r), win_loss(r)));
                         crest_image(ui, icons, &r.tier, 20.0);
                     }
@@ -2293,7 +2293,7 @@ fn lp_chip(ui: &mut egui::Ui, name: &str, d: i32) {
             if d != 0 {
                 trend_arrow(ui, d > 0);
             }
-            ui.label(RichText::new(if d == 0 { "±0".to_string() } else { d.abs().to_string() }).color(TEXT).size(13.0).strong());
+            ui.label(RichText::new(if d == 0 { "±0".to_string() } else { d.abs().to_string() }).color(TEXT).size(13.0).bold());
             ui.label(RichText::new("LP").color(MUTED).size(11.0));
         });
     });
@@ -2303,9 +2303,9 @@ fn lp_chip(ui: &mut egui::Ui, name: &str, d: i32) {
 fn rank_stat(ui: &mut egui::Ui, name: &str, r: &vault::Rank, trend: Option<bool>, icons: &mut icons::Icons) -> egui::Response {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 5.0;
-        ui.label(RichText::new(name).color(MUTED).size(11.0).strong());
+        ui.label(RichText::new(name).color(MUTED).size(11.0).bold());
         crest_image(ui, icons, &r.tier, 20.0);
-        ui.label(RichText::new(division_lp(r)).color(color_of_tier(&r.tier)).size(12.5).strong());
+        ui.label(RichText::new(division_lp(r)).color(color_of_tier(&r.tier)).size(12.5).bold());
         if let Some(up) = trend {
             trend_arrow(ui, up);
         }
@@ -2349,7 +2349,7 @@ fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Ic
                         ui.painter().rect_filled(rect, CornerRadius::same(5), BORDER);
                     }
                 }
-                ui.add_sized([50.0, 18.0], egui::Label::new(RichText::new(result).color(color).size(12.0).strong()));
+                ui.add_sized([50.0, 18.0], egui::Label::new(RichText::new(result).color(color).size(12.0).bold()));
                 if g.champion == 0 {
                     // Saved before details were kept: filled in by the next refresh.
                     ui.add_sized([210.0, 18.0], egui::Label::new(RichText::new("—").color(MUTED).size(12.0)));
@@ -2367,7 +2367,7 @@ fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Ic
                     part(&mut kda, &format!(" / {}", g.assists), TEXT);
                     ui.add_sized([74.0, 18.0], egui::Label::new(kda));
                     if w >= 330.0 {
-                        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(format!("{ratio} KDA")).color(GOLD).size(12.0).strong()));
+                        ui.add_sized([62.0, 18.0], egui::Label::new(RichText::new(format!("{ratio} KDA")).color(GOLD).size(12.0).bold()));
                     }
                     if w >= 480.0 {
                         ui.add_sized([110.0, 18.0], egui::Label::new(RichText::new(format!("{} CS · {:.1}/m", g.cs, g.cs as f32 / mins)).color(MUTED).size(12.0)));
@@ -2509,7 +2509,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Cloud sync (GitHub)").color(TEXT).strong());
+                    ui.label(RichText::new("Cloud sync (GitHub)").color(TEXT).bold());
                     if sync_on {
                         let when = last_sync.map(ago).unwrap_or_else(|| "never".into());
                         ui.label(RichText::new(format!("Synced with {repo} — last sync {when}")).color(TEXT).size(12.0));
@@ -2542,7 +2542,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Master password").color(TEXT).strong());
+                    ui.label(RichText::new("Master password").color(TEXT).bold());
                     field_label(ui, "Current");
                     ui.add(text_input(&mut su.old_pw).password(true));
                     field_label(ui, "New");
@@ -2560,7 +2560,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Profile links").color(TEXT).strong());
+                    ui.label(RichText::new("Profile links").color(TEXT).bold());
                     ui.label(
                         RichText::new(
                             "Buttons next to Play that open the account on these sites. \
@@ -2578,7 +2578,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Riot API key (rank refresh)").color(TEXT).strong());
+                    ui.label(RichText::new("Riot API key (rank refresh)").color(TEXT).bold());
                     ui.label(
                         RichText::new(
                             "Optional. Without a key, rank and level update whenever you log in with \
@@ -2615,7 +2615,7 @@ impl App {
 
                     ui.add_space(8.0);
                     ui.separator();
-                    ui.label(RichText::new("Backup").color(TEXT).strong());
+                    ui.label(RichText::new("Backup").color(TEXT).bold());
                     ui.label(
                         RichText::new(
                             "Export writes an encrypted copy of the vault (same master password). \
@@ -3027,7 +3027,7 @@ fn date_string(secs: u64) -> String {
 }
 
 fn primary_button(text: &str) -> egui::Button<'static> {
-    egui::Button::new(RichText::new(text.to_string()).color(ON_ACCENT).strong())
+    egui::Button::new(RichText::new(text.to_string()).color(ON_ACCENT).bold())
         .fill(ACCENT)
         .corner_radius(CornerRadius::same(8))
         .min_size(Vec2::new(96.0, 32.0))
@@ -3046,7 +3046,7 @@ fn secondary_button(text: &str) -> egui::Button<'static> {
 fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
     let mut clicked = false;
     ui.horizontal(|ui| {
-        ui.label(RichText::new(title).size(16.0).color(TEXT).strong());
+        ui.label(RichText::new(title).size(16.0).color(TEXT).bold());
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let (rect, resp) = ui.allocate_exact_size(Vec2::new(32.0, 28.0), egui::Sense::click());
             let hovered = resp.hovered();
@@ -3066,7 +3066,7 @@ fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
 fn section_label(ui: &mut egui::Ui, title: &str, count: usize) {
     ui.horizontal(|ui| {
         ui.add_space(4.0);
-        ui.label(RichText::new(title).size(11.0).color(HEADING).strong().extra_letter_spacing(1.0));
+        ui.label(RichText::new(title).size(11.0).color(HEADING).bold().extra_letter_spacing(1.0));
         ui.label(RichText::new(count.to_string()).size(11.0).color(MUTED.gamma_multiply(0.6)));
     });
     ui.add_space(2.0);
@@ -3387,7 +3387,44 @@ fn ago(t: u64) -> String {
     }
 }
 
+/// Font family for bold text (see [`Bold`]).
+fn bold_family() -> egui::FontFamily {
+    egui::FontFamily::Name("bold".into())
+}
+
+/// Plus Jakarta Sans (assets/fonts, SIL Open Font License) for all text, with a
+/// heavier cut as the "bold" family. egui's own fonts stay behind it as a
+/// fallback for symbols it doesn't have.
+fn apply_fonts(ctx: &egui::Context) {
+    use egui::{FontData, FontFamily};
+    let mut fonts = egui::FontDefinitions::default();
+    let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
+    for (name, data, family) in [
+        ("jakarta", &include_bytes!("../assets/fonts/PlusJakartaSans-Medium.ttf")[..], FontFamily::Proportional),
+        ("jakarta-bold", &include_bytes!("../assets/fonts/PlusJakartaSans-SemiBold.ttf")[..], bold_family()),
+    ] {
+        fonts.font_data.insert(name.into(), Arc::new(FontData::from_static(data)));
+        let mut list = vec![name.to_string()];
+        list.extend(fallback.iter().cloned());
+        fonts.families.insert(family, list);
+    }
+    ctx.set_fonts(fonts);
+}
+
+/// `.bold()` for [`RichText`]: the bold font, in place of egui's `strong()`
+/// which only brightens the color.
+trait Bold {
+    fn bold(self) -> Self;
+}
+
+impl Bold for RichText {
+    fn bold(self) -> Self {
+        self.strong().family(bold_family())
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
+    apply_fonts(ctx);
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = PANEL;
