@@ -1549,14 +1549,6 @@ fn win_loss(r: &vault::Rank) -> String {
     format!("{}W {}L · {wr}% WR", r.wins, r.losses)
 }
 
-/// What follows the rank on a card: "54 LP · 10W 8L · 56% WR"
-fn rank_details(s: &RankStats) -> String {
-    match s.solo.as_ref().or(s.flex.as_ref()) {
-        Some(r) => format!("{} LP · {}", r.lp, win_loss(r)),
-        None => String::new(),
-    }
-}
-
 /// "Emerald III", "Master", "Gold I (Flex)", "Unranked"
 fn rank_title(s: &RankStats) -> String {
     let title = |r: &vault::Rank| {
@@ -1579,14 +1571,6 @@ fn mmr_of(s: &RankStats) -> Option<&vault::MmrEstimate> {
 /// The account's own Solo/Duo rank, which the estimate is compared with.
 fn own_rank<'a>(s: &'a RankStats, _: &vault::MmrEstimate) -> Option<&'a vault::Rank> {
     s.solo.as_ref()
-}
-
-/// "Emerald II" and its tier color
-fn mmr_title(m: &vault::MmrEstimate) -> (String, Color32) {
-    let r = rank::rank_of_score(m.score);
-    let t = rank::tier_name(&r.tier);
-    let title = if r.division.is_empty() { t } else { format!("{t} {}", r.division) };
-    (title, color_of_tier(&r.tier))
 }
 
 /// Some(true) when the lobby was clearly above the account's rank, Some(false) when below.
@@ -1829,7 +1813,7 @@ fn account_card(
                         }
                     });
 
-                    // "EUW · [crest] Emerald III  54 LP · 10W 8L · 56% WR"
+                    // "EUW · [crest] Emerald III 54 LP ▲ ●●●●●"
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if !acc.region.is_empty() {
@@ -1845,6 +1829,15 @@ fn account_card(
                                 ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(16.0)));
                             }
                             ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).strong());
+                            if let Some(r) = shown {
+                                ui.label(RichText::new(format!("{} LP", r.lp)).color(MUTED).size(12.0));
+                            }
+                            // Only the arrow: the open card has the full estimate.
+                            if let Some(m) = mmr_of(s).filter(|_| show_mmr) {
+                                if let Some(up) = mmr_trend(s, m) {
+                                    trend_arrow(ui, up).on_hover_text(mmr_tooltip(s, m));
+                                }
+                            }
                             if let Some(left) = rank::decay_days_left(s, store::now()).filter(|d| *d <= DECAY_WARN_DAYS) {
                                 let (text, color) = match left {
                                     0 => ("Decaying".to_string(), Color32::from_rgb(230, 110, 110)),
@@ -1854,23 +1847,8 @@ fn account_card(
                                 ui.label(RichText::new(text).color(color).size(12.0).strong());
                             }
                             if !s.form.is_empty() {
-                                form_dots(ui, &s.form);
-                            }
-                            let details = rank_details(s);
-                            let mmr = mmr_of(s).filter(|_| show_mmr);
-                            if !details.is_empty() {
                                 ui.add_space(2.0);
-                                let label = egui::Label::new(RichText::new(details).color(MUTED).size(12.0));
-                                ui.add(if mmr.is_some() { label } else { label.truncate() });
-                            }
-                            if let Some(m) = mmr {
-                                ui.label(RichText::new("·").color(MUTED).size(12.0));
-                                if let Some(up) = mmr_trend(s, m) {
-                                    trend_arrow(ui, up);
-                                }
-                                let (title, color) = mmr_title(m);
-                                ui.label(RichText::new("MMR ≈").color(MUTED).size(12.0));
-                                ui.add(egui::Label::new(RichText::new(title).color(color).size(12.0).strong()).truncate());
+                                form_dots(ui, &s.form);
                             }
                         }
                     });
@@ -3260,7 +3238,6 @@ mod tests {
         assert!(!matches_search(&a, "diamond"));
         let s = a.stats.as_ref().unwrap();
         assert_eq!(rank_line(s), "Gold II · 5 LP");
-        assert_eq!(rank_details(s), "5 LP · 0W 0L");
         assert_eq!(rank_title(s), "Gold II");
         let r = vault::Rank { wins: 10, losses: 8, ..Default::default() };
         assert_eq!(win_loss(&r), "10W 8L · 56% WR");

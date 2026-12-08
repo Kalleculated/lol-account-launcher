@@ -121,7 +121,8 @@ Binary: `target\release\lol-login.exe`
 - Accounts are shown by their Riot ID (Name#TAG). With "Start League after login" on,
   rank (Solo/Flex), LP, wins/losses, win rate and level are read from the
   League client after each login, and the Riot ID is filled in automatically.
-- Cards show the equipped summoner icon with the level, then #TAG · server · rank crest.
+- Cards show the equipped summoner icon with the level, then #TAG · server · rank crest, LP
+  and the last 5 games; wins/losses and win rate are in the details.
   Icons and crests are fetched once from CommunityDragon and cached in
   `%APPDATA%\LolAccountLauncher\config\icons`.
 - Recent form: dots after the rank for the last 5 Solo/Duo games, oldest left (green win, red
@@ -150,8 +151,9 @@ Binary: `target\release\lol-login.exe`
 
 With a Riot API key, each refresh also estimates the account's MMR from its last ranked game
 (Solo/Duo only, never Flex), the way op.gg and DPM.LOL do: the average current Solo/Duo rank of the other players
-in that game, shown as e.g. `MMR ≈ Emerald I`, with the rank colored by tier like the account's own. A green up arrow means the lobby was clearly
-above the account's Solo/Duo rank, a red down arrow below; the card's details show more and explain it on hover (lobby rank with LP, win/loss, how far from your
+in that game. The card shows a green up arrow after the LP when the lobby was clearly above the
+account's Solo/Duo rank, a red down arrow when below (hover it for the estimate). The card's details
+show it as e.g. `MMR ≈ Emerald I`, colored by tier, and explain it on hover (lobby rank with LP, win/loss, how far from your
 rank). Riot doesn't publish MMR, so this is only a guess, based on the players' ranks now (not at
 game time). Unranked players are left out, and at least 3 ranked players are needed.
 
