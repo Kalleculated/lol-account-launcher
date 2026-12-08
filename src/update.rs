@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
 
-const LATEST: &str = "https://api.github.com/repos/Kalleculated/lol-account-launcher/releases/latest";
+const LATEST: &str = "https://api.github.com/repos/Kalleculated/warded/releases/latest";
 const UA: &str = "warded-updater";
 
 #[derive(Clone, Debug, PartialEq)]

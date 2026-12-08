@@ -6,7 +6,7 @@ Formerly "Account Launcher": updating keeps your vault, settings and keys.
 ## Download
 
 Grab `Warded-vX.exe` (or the zip) from the
-[latest release](https://github.com/Kalleculated/lol-account-launcher/releases/latest) — no install needed.
+[latest release](https://github.com/Kalleculated/warded/releases/latest) — no install needed.
 The exe isn't code-signed, so Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
 Not affiliated with or endorsed by Riot Games. It fills your login into the Riot Client for you;
