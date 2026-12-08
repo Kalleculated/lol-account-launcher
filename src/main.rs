@@ -2759,7 +2759,7 @@ fn rank_stat(ui: &mut egui::Ui, name: &str, r: &vault::Rank, trend: Option<bool>
 }
 
 /// One row per recent Solo/Duo game: champion, result, K/D/A, CS, length, when.
-/// With `fit`, the rows grow so the list ends that far below its top.
+/// With `fit`, the rows grow so a full list ends that far below its top.
 fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Icons, fit: Option<f32>) {
     const ROW: f32 = 36.0; // 26 content + 2 × 5 margin
     const GAP: f32 = 4.0;
@@ -2773,8 +2773,10 @@ fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Ic
         return;
     }
     // Spread the room left under the heading: whole pixels onto each row's
-    // margin, the rest into the gaps, so the last row ends exactly at `fit`.
-    let n = form.len() as f32;
+    // margin, the rest into the gaps, so a full list ends exactly at `fit`.
+    // A shorter list is sized as if full, so its rows keep the same height and
+    // spacing and the room left over stays empty at the bottom.
+    let n = form.len().max(vault::FORM_GAMES) as f32;
     let room = fit.map_or(0.0, |h| h - (ui.cursor().top() - top) - (n * ROW + (n - 1.0) * GAP)).max(0.0);
     let pad = ((room / n / 2.0).floor()).min(20.0);
     let gap = if n > 1.0 { GAP + (room - 2.0 * pad * n) / (n - 1.0) } else { GAP };
@@ -4619,7 +4621,8 @@ fn demo_extras(i: usize, now: u64, mut s: RankStats) -> RankStats {
         (seed >> 33) % n
     };
     const CHAMPS: [u32; 8] = [157, 103, 222, 412, 64, 21, 99, 238];
-    s.form = (0..5)
+    // One account with a short list, to show the layout with fewer games.
+    s.form = (0..if i == 1 { 2 } else { 5 })
         .map(|g| {
             let duration = 1200 + rnd(900) as u32;
             vault::FormGame {
