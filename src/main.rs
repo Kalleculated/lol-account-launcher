@@ -157,6 +157,17 @@ struct Undo {
     until: std::time::Instant,
 }
 
+/// The first-run guide's pages.
+#[derive(Clone, Copy, PartialEq)]
+enum Setup {
+    Sync,
+    Riot,
+}
+const GITHUB_NEW_REPO: &str = "https://github.com/new?name=lol-vault&visibility=private&description=Warded%20vault%20(encrypted)";
+const GITHUB_NEW_TOKEN: &str = "https://github.com/settings/personal-access-tokens/new?name=Warded%20vault%20sync&description=Lets%20Warded%20sync%20its%20encrypted%20vault&contents=write";
+const RIOT_APP_TYPE: &str = "https://developer.riotgames.com/app-type";
+const RIOT_APPS: &str = "https://developer.riotgames.com/apps";
+
 /// What the select bar does to the ticked accounts.
 enum Bulk {
     Delete,
@@ -231,6 +242,8 @@ struct App {
     show_settings: bool,
     /// The bulk import page, shown in place of the list while Some.
     import_ui: Option<ImportUi>,
+    /// The first-run guide (GitHub sync, then the Riot API key), shown in place of the list while Some.
+    setup: Option<Setup>,
     settings_ui: SettingsUi,
     /// Accounts ticked for a bulk action; the list is in select mode while not empty.
     chosen: Vec<String>,
@@ -283,6 +296,7 @@ impl App {
             form_open: false,
             show_settings: false,
             import_ui: None,
+            setup: None,
             settings_ui: SettingsUi::default(),
             chosen: Vec::new(),
             undo: None,
@@ -544,6 +558,7 @@ impl App {
         self.drop_undo();
         self.confirm_switch = None;
         self.show_settings = false;
+        self.setup = None;
         self.settings_ui = SettingsUi::default();
         self.import_ui = None;
         self.gate = Gate { remember: true, ..Default::default() };
@@ -1191,6 +1206,7 @@ impl App {
                         self.settings = Settings::load(&self.dir);
                         self.enter(key, m.contents);
                         self.apply_remember(remember);
+                        self.setup = Some(Setup::Sync);
                         if m.missing_passwords.is_empty() {
                             self.set_status(Status::Ok("Accounts moved into the encrypted vault".into()));
                         } else {
@@ -1212,6 +1228,7 @@ impl App {
                         self.enter(k, VaultContents::default());
                         self.apply_remember(remember);
                         self.persist();
+                        self.setup = Some(Setup::Sync);
                     }
                     Err(e) => self.gate.error = format!("{e:#}"),
                 }
@@ -1275,6 +1292,9 @@ impl App {
         self.enter(key, contents);
         self.apply_remember(remember);
         self.write_vault();
+        if !self.has_riot_key {
+            self.setup = Some(Setup::Riot);
+        }
     }
 
     fn gate_ui(&mut self, ui: &mut egui::Ui, screen: Screen) {
@@ -1581,6 +1601,13 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
                 .show(ui, |ui| self.import_page(ui));
+            self.dialogs(&ctx);
+            return;
+        }
+        if self.setup.is_some() {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+                .show(ui, |ui| self.setup_page(ui, &ctx));
             self.dialogs(&ctx);
             return;
         }
@@ -3295,6 +3322,119 @@ impl App {
         self.set_status(Status::Ok(format!("Imported {n} account{}", if n == 1 { "" } else { "s" })));
     }
 
+    /// The first-run guide: connect GitHub sync, then add a Riot API key. Both can be skipped
+    /// and set up later in Settings.
+    fn setup_page(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let Some(step) = self.setup else { return };
+        let mut action = None;
+        let mut skip = false;
+        let su = &mut self.settings_ui;
+        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            ui.vertical_centered(|ui| {
+                ui.set_max_width(560.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    let n = if step == Setup::Sync { 1 } else { 2 };
+                    ui.label(RichText::new(format!("SETUP · STEP {n} OF 2")).color(ACCENT).size(11.5).strong());
+                    let (title, intro) = match step {
+                        Setup::Sync => (
+                            "Sync with GitHub",
+                            "Optional. Keeps an encrypted copy of your vault in a private GitHub repo, so it is \
+                             backed up and your other PCs can use it. GitHub only ever sees the encrypted file.",
+                        ),
+                        Setup::Riot => (
+                            "Riot API key",
+                            "Optional. With a key, rank, LP and level refresh for all your accounts at once. \
+                             Without one, they only update when you log in with \"Start League after login\" on. \
+                             The key stays on this PC and is never synced.",
+                        ),
+                    };
+                    ui.label(RichText::new(title).size(22.0).color(TEXT).bold());
+                    ui.label(RichText::new(intro).color(MUTED));
+                    ui.add_space(10.0);
+                    match step {
+                        Setup::Sync => {
+                            guide_step(
+                                ui,
+                                1,
+                                "Create a private repo for the vault. The page opens with the name lol-vault and \
+                                 Private already set: just click Create repository.",
+                                Some(("Create repo on GitHub", GITHUB_NEW_REPO)),
+                            );
+                            guide_step(
+                                ui,
+                                2,
+                                "Create a token for it. Under Repository access choose \"Only select repositories\" \
+                                 and pick that repo. Contents: Read and write is already set. Click Generate token \
+                                 and copy it.",
+                                Some(("Create token on GitHub", GITHUB_NEW_TOKEN)),
+                            );
+                            guide_step(ui, 3, "Paste both here.", None);
+                            field_label(ui, "Repo (owner/name)");
+                            ui.add(text_input(&mut su.repo).hint_text("yourname/lol-vault"));
+                            field_label(ui, "GitHub token");
+                            ui.add(text_input(&mut su.token).password(true).hint_text("github_pat_…"));
+                        }
+                        Setup::Riot => {
+                            guide_step(
+                                ui,
+                                1,
+                                "Sign in with your Riot account and choose Personal API Key. Fill in the form: a name \
+                                 such as Warded and a short description, for example \"Shows the rank of my own \
+                                 accounts\". Personal keys are accepted automatically.",
+                                Some(("Register on developer.riotgames.com", RIOT_APP_TYPE)),
+                            );
+                            guide_step(
+                                ui,
+                                2,
+                                "Open your apps, click the new app and copy its API key (it starts with RGAPI-). \
+                                 Unlike the dashboard's development key, it doesn't expire after 24 hours.",
+                                Some(("Open my Riot apps", RIOT_APPS)),
+                            );
+                            guide_step(ui, 3, "Paste it here.", None);
+                            field_label(ui, "Riot API key");
+                            ui.add(text_input(&mut su.riot_key).password(true).hint_text("RGAPI-…"));
+                        }
+                    }
+                    if !su.msg.is_empty() && !su.msg_ok {
+                        ui.label(RichText::new(&su.msg).color(DANGER));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        let (go, act) = match step {
+                            Setup::Sync => ("Connect", SettingsAction::Connect),
+                            Setup::Riot => ("Save key", SettingsAction::SaveRiotKey),
+                        };
+                        if ui.add(primary_button(go)).clicked() {
+                            action = Some(act);
+                        }
+                        if ui.add(secondary_button("Skip")).on_hover_text("You can do this later in Settings").clicked() {
+                            skip = true;
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Both steps can also be done later in Settings.").color(MUTED).size(11.5));
+                });
+            });
+        });
+
+        let mut next = skip;
+        if let Some(a) = action {
+            self.settings_action(a, ctx);
+            next = self.settings_ui.msg_ok;
+        }
+        if next {
+            let done = std::mem::take(&mut self.settings_ui.msg);
+            self.setup = match step {
+                Setup::Sync if !self.has_riot_key => Some(Setup::Riot),
+                _ => None,
+            };
+            if self.setup.is_none() {
+                self.set_status(Status::Ok(if done.is_empty() { "You're all set. Add your first account".into() } else { done }));
+            }
+        }
+    }
+
     fn settings_action(&mut self, action: SettingsAction, ctx: &egui::Context) {
         let su = &mut self.settings_ui;
         let result: Result<String, String>;
@@ -4458,4 +4598,22 @@ fn ctrl_clicked(i: &egui::InputState) -> bool {
     i.events.iter().any(|e| {
         matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } if modifiers.command)
     }) || (i.modifiers.command && i.pointer.primary_clicked())
+}
+
+/// One numbered step of the setup guide, with a button that opens its page.
+fn guide_step(ui: &mut egui::Ui, n: usize, text: &str, link: Option<(&str, &str)>) {
+    ui.horizontal_top(|ui| {
+        let (r, _) = ui.allocate_exact_size(Vec2::splat(22.0), egui::Sense::hover());
+        ui.painter().circle_filled(r.center(), 11.0, CHIP);
+        ui.painter().text(r.center(), egui::Align2::CENTER_CENTER, n.to_string(), egui::FontId::proportional(12.0), ACCENT);
+        ui.vertical(|ui| {
+            ui.label(RichText::new(text).color(TEXT));
+            if let Some((label, url)) = link {
+                if ui.add(secondary_button(&format!("{label} ↗"))).on_hover_text(url).clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+                }
+            }
+        });
+    });
+    ui.add_space(6.0);
 }
