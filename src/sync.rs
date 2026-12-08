@@ -76,7 +76,7 @@ impl GitHubRemote {
         req.header("Authorization", format!("Bearer {}", self.token))
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .header("User-Agent", "lol-account-launcher")
+            .header("User-Agent", "warded")
     }
 }
 

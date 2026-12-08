@@ -2419,34 +2419,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lol-login"
-version = "0.1.14"
-dependencies = [
- "anyhow",
- "arboard",
- "argon2",
- "base64",
- "chacha20poly1305",
- "directories",
- "eframe",
- "enigo",
- "getrandom 0.4.3",
- "image",
- "keyring",
- "resvg",
- "rfd",
- "serde",
- "serde_json",
- "sha2",
- "tray-icon",
- "ureq",
- "windows 0.62.2",
- "windows-sys 0.101.0",
- "winresource",
- "zeroize",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4471,6 +4443,34 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "warded"
+version = "0.1.14"
+dependencies = [
+ "anyhow",
+ "arboard",
+ "argon2",
+ "base64",
+ "chacha20poly1305",
+ "directories",
+ "eframe",
+ "enigo",
+ "getrandom 0.4.3",
+ "image",
+ "keyring",
+ "resvg",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tray-icon",
+ "ureq",
+ "windows 0.62.2",
+ "windows-sys 0.101.0",
+ "winresource",
+ "zeroize",
 ]
 
 [[package]]

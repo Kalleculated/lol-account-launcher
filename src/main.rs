@@ -1263,7 +1263,7 @@ impl eframe::App for App {
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::symmetric(20, 14)))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Account Launcher").font(FontId::proportional(18.0)).color(TEXT).strong());
+                    ui.label(RichText::new("Warded").font(FontId::proportional(18.0)).color(TEXT).strong());
                     if unlocked {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
@@ -3222,7 +3222,7 @@ fn main() -> eframe::Result {
     let run = |renderer| {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
-                .with_title("Account Launcher")
+                .with_title("Warded")
                 .with_inner_size([660.0, 640.0])
                 .with_min_inner_size([460.0, 420.0])
                 .with_icon(window_icon())
@@ -3230,7 +3230,7 @@ fn main() -> eframe::Result {
             renderer,
             ..Default::default()
         };
-        eframe::run_native("Account Launcher", options, Box::new(move |cc| {
+        eframe::run_native("Warded", options, Box::new(move |cc| {
             APP_STARTED.store(true, Ordering::SeqCst);
             Ok(Box::new(App::new(cc, start_hidden)))
         }))

@@ -73,7 +73,7 @@ impl Tray {
         dark_menus();
         let icon = tray_icon::Icon::from_rgba(rgba, w, h).ok()?;
         let icon = TrayIconBuilder::new()
-            .with_tooltip("Account Launcher")
+            .with_tooltip("Warded")
             .with_icon(icon)
             .with_menu_on_left_click(false)
             .build()
@@ -94,7 +94,7 @@ impl Tray {
         };
         let menu = Menu::new();
         let toggle = item(
-            if st.window_visible { "Hide Account Launcher" } else { "Show Account Launcher" },
+            if st.window_visible { "Hide Warded" } else { "Show Warded" },
             true,
             TrayCmd::ToggleWindow,
         );
@@ -195,6 +195,7 @@ fn windows_build() -> u32 {
 #[cfg(windows)]
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 #[cfg(windows)]
+// Kept from the old name ("Account Launcher") so existing entries stay recognized.
 const RUN_VALUE: &str = "Account Launcher";
 /// Argument the autostart entry passes, so the app starts in the tray.
 pub const AUTOSTART_ARG: &str = "--tray";

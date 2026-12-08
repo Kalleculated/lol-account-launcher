@@ -1,6 +1,6 @@
 @echo off
 cd /d "%~dp0"
-echo Building Account Launcher (first build takes a few minutes)...
+echo Building Warded (first build takes a few minutes)...
 echo.
 cargo build --release
 if errorlevel 1 (
@@ -11,8 +11,8 @@ if errorlevel 1 (
     pause
     exit /b 1
 )
-copy /Y "target\release\lol-login.exe" "Account Launcher.exe" >nul
+copy /Y "target\release\warded.exe" "Warded.exe" >nul
 echo.
-echo Done: "Account Launcher.exe" is in this folder.
-start "" "Account Launcher.exe"
+echo Done: "Warded.exe" is in this folder.
+start "" "Warded.exe"
 pause

@@ -1,10 +1,11 @@
-# Account Launcher (League of Legends)
+# Warded
 
-Save multiple Riot accounts and log in with one click.
+Save multiple League of Legends accounts, log in with one click and keep an eye on their ranks.
+Formerly "Account Launcher": updating keeps your vault, settings and keys.
 
 ## Download
 
-Grab `Account Launcher.exe` (or the zip) from the
+Grab `Warded-vX.exe` (or the zip) from the
 [latest release](https://github.com/Kalleculated/lol-account-launcher/releases/latest) — no install needed.
 The exe isn't code-signed, so Windows SmartScreen may warn the first time: **More info → Run anyway**.
 
@@ -15,7 +16,7 @@ use at your own risk. For rank refresh, use your own Riot API key (Settings); ne
 
 ### 1. Create your vault (first start)
 
-1. Start `Account Launcher.exe` and click **Create new vault**.
+1. Start `Warded.exe` and click **Create new vault**.
 2. Pick a **master password**. It encrypts all your accounts and passwords. It can't be recovered:
    if you forget it, the vault (and any synced or backed-up copy) can't be opened.
 3. Leave **Remember on this PC** on if you only want to type it once per PC. The derived key is
@@ -40,7 +41,7 @@ the encrypted file; your master password never leaves the PC.
 1. Open [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new)
    (Settings → Developer settings → Personal access tokens → **Fine-grained tokens** →
    **Generate new token**).
-2. **Token name**: e.g. `Account Launcher`. **Expiration**: your choice; when it runs out, sync
+2. **Token name**: e.g. `Warded`. **Expiration**: your choice; when it runs out, sync
    stops until you paste a new token.
 3. **Repository access**: **Only select repositories** → pick your `lol-vault` repo.
 4. **Permissions** → **Repository permissions** → **Contents**: **Read and write**. Nothing else
@@ -84,13 +85,14 @@ Don't share it or post it anywhere.
 cargo build --release
 ```
 
-Binary: `target\release\lol-login.exe`
+Binary: `target\release\warded.exe`
 
 ## How it works
 
 - Accounts **and** passwords live in one encrypted vault:
   `%APPDATA%\LolAccountLauncher\config\vault.lolvault`
   (master password -> Argon2id -> XChaCha20-Poly1305). Settings: `settings.json` next to it.
+  The folder keeps the app's old name, so versions before and after the rename share it.
 - "Remember on this PC" stores the derived key in Windows Credential Manager, so you
   only type the master password once per PC.
 - Optional sync to a private GitHub repo: see [Setup](#2-optional-sync-the-vault-between-pcs-with-github).
@@ -225,3 +227,7 @@ OpenGL.
 - To preview the UI with fake data, point `LOLVAULT_DATA_DIR` at an empty folder and run
   `cargo test write_demo_vault -- --ignored`, then start the app with the same variable set.
   That folder gets its own credential entries, so your real vault, token and keys are untouched.
+
+## License
+
+[MIT](LICENSE)

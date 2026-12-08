@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{path::PathBuf, time::Duration};
 
 const LATEST: &str = "https://api.github.com/repos/Kalleculated/lol-account-launcher/releases/latest";
-const UA: &str = "lol-account-launcher-updater";
+const UA: &str = "warded-updater";
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Release {
@@ -45,12 +45,11 @@ pub fn latest() -> Result<Release> {
 pub fn parse_release(json: &str) -> Result<Release> {
     let v: serde_json::Value = serde_json::from_str(json).context("bad release info")?;
     let tag = v["tag_name"].as_str().context("release has no tag")?;
-    let asset = v["assets"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|a| a["name"].as_str().is_some_and(|n| n.starts_with("AccountLauncher-") && n.ends_with(".exe")))
-        .context("release has no .exe")?;
+    // "Warded-v…exe"; releases from before the rename only have "AccountLauncher-v…exe".
+    let exe = |prefix: &str| {
+        v["assets"].as_array().into_iter().flatten().find(move |a| a["name"].as_str().is_some_and(|n| n.starts_with(prefix) && n.ends_with(".exe")))
+    };
+    let asset = exe("Warded-").or_else(|| exe("AccountLauncher-")).context("release has no .exe")?;
     let sha256 = asset["digest"]
         .as_str()
         .and_then(|d| d.strip_prefix("sha256:"))
@@ -171,6 +170,13 @@ mod tests {
         assert_eq!(r.sha256, "fbf8451b01631ac883bbc82f35ccfe30bb8722eb291c971c84b81dc7301f9c84");
         // No digest → refuse (nothing to verify against).
         assert!(parse_release(&json.replace("\"digest\":\"sha256:FBF", "\"x\":\"")).is_err());
+        // After the rename: the Warded exe wins over the copy under the old name.
+        let both = json.replace(
+            r#"{"name":"AccountLauncher-v0.1.3.exe""#,
+            r#"{"name":"Warded-v0.1.3.exe","browser_download_url":"https://z/new","size":7,"digest":"sha256:FBF8451B01631AC883BBC82F35CCFE30BB8722EB291C971C84B81DC7301F9C84"},
+               {"name":"AccountLauncher-v0.1.3.exe""#,
+        );
+        assert_eq!(parse_release(&both).unwrap().exe_url, "https://z/new");
     }
 
     /// Network: downloads the real latest release over a dummy exe.
@@ -179,7 +185,7 @@ mod tests {
     fn install_latest_over_dummy() {
         let dir = std::env::temp_dir().join(format!("lolvault-update-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let exe = dir.join("Account Launcher.exe");
+        let exe = dir.join("Warded.exe");
         std::fs::write(&exe, b"old").unwrap();
         let rel = latest().unwrap();
         assert_eq!(install_to(&rel, exe.clone()).unwrap(), exe);

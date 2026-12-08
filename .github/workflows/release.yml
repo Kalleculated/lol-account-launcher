@@ -32,14 +32,17 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory dist | Out-Null
-          Copy-Item target/release/lol-login.exe "dist/Account Launcher.exe"
-          Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "AccountLauncher-${{ github.ref_name }}-windows-x64.zip"
-          Copy-Item "dist/Account Launcher.exe" "AccountLauncher-${{ github.ref_name }}.exe"
+          Copy-Item target/release/warded.exe "dist/Warded.exe"
+          Copy-Item README.md, LICENSE dist/
+          Compress-Archive -Path dist/* -DestinationPath "Warded-${{ github.ref_name }}-windows-x64.zip"
+          Copy-Item "dist/Warded.exe" "Warded-${{ github.ref_name }}.exe"
+          # Same exe under the old name: versions from before the rename only update to that.
+          Copy-Item "dist/Warded.exe" "AccountLauncher-${{ github.ref_name }}.exe"
       - uses: softprops/action-gh-release@v2
         if: github.ref_type == 'tag'
         with:
           generate_release_notes: true
           files: |
-            AccountLauncher-${{ github.ref_name }}-windows-x64.zip
+            Warded-${{ github.ref_name }}-windows-x64.zip
+            Warded-${{ github.ref_name }}.exe
             AccountLauncher-${{ github.ref_name }}.exe
