@@ -1,7 +1,7 @@
 //! Rank and level, read either from the running League client (right after a
 //! login, no key needed) or from Riot's public API with a personal key.
 
-use crate::vault::{DecayBank, FORM_GAMES, FormGame, LP_HISTORY_MAX, LpPoint, MmrEstimate, Rank, RankStats};
+use crate::vault::{DecayBank, FORM_GAMES, FormGame, LP_HISTORY_MAX, LobbyGame, LpPoint, MMR_GAMES, MmrEstimate, Rank, RankStats};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::Value;
@@ -377,28 +377,32 @@ impl Api {
         Ok(v)
     }
 
-    /// Estimated MMR from the account's last Solo/Duo game (never Flex). When no newer game
-    /// was played than the one `prev` came from, `prev` is kept (one request).
+    /// Estimated MMR from the account's last `MMR_GAMES` Solo/Duo games (never Flex). Games
+    /// already in `prev` aren't looked up again, so a refresh without new games costs one request.
     pub fn mmr(&self, region: &str, puuid: &str, prev: Option<&MmrEstimate>) -> Result<Option<MmrEstimate>> {
         let platform = platform(region).context("set the account's region first")?;
         let base = format!("https://{}.api.riotgames.com/lol/match/v5/matches", match_host(region));
-        let ids = self.get(&format!("{base}/by-puuid/{puuid}/ids?queue=420&start=0&count=1"), "match history")?;
-        let Some(id) = ids.as_array().and_then(|a| a.first()).and_then(|v| v.as_str()) else {
-            return Ok(prev.filter(|p| p.queue == 420).cloned());
-        };
-        if let Some(p) = prev.filter(|p| p.match_id == id && p.queue == 420) {
-            return Ok(Some(p.clone()));
-        }
-        let game = self.game(region, id)?;
-        let mut scores = Vec::new();
-        for other in lobby(&game, puuid) {
-            match self.entries_of(platform, other) {
-                Ok(entries) => scores.extend(lobby_score(&entries)),
-                Err(e) if e.to_string().ends_with("not found") => {}
-                Err(e) => return Err(e),
+        let ids = self.get(&format!("{base}/by-puuid/{puuid}/ids?queue=420&start=0&count={MMR_GAMES}"), "match history")?;
+        let prev = prev.filter(|p| p.queue == 420);
+        let known = prev.map(known_games).unwrap_or_default();
+        let mut games = Vec::new();
+        for id in ids.as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            if let Some(g) = known.iter().find(|g| g.match_id == id) {
+                games.push(g.clone());
+                continue;
             }
+            let game = self.game(region, id)?;
+            let mut scores = Vec::new();
+            for other in lobby(&game, puuid) {
+                match self.entries_of(platform, other) {
+                    Ok(entries) => scores.extend(lobby_score(&entries)),
+                    Err(e) if e.to_string().ends_with("not found") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            games.push(lobby_game(id, &game, puuid, &scores));
         }
-        Ok(Some(estimate(id, &game, puuid, &scores)))
+        Ok(average(games).or_else(|| prev.cloned()))
     }
 }
 
@@ -474,7 +478,8 @@ fn form_game(id: &str, game: &Value, me: &str) -> FormGame {
     }
 }
 
-fn estimate(id: &str, game: &Value, me: &str, scores: &[i32]) -> MmrEstimate {
+/// One game's lobby average from a match-v5 answer and the other players' scores.
+fn lobby_game(id: &str, game: &Value, me: &str, scores: &[i32]) -> LobbyGame {
     let info = &game["info"];
     let ended = info["gameEndTimestamp"].as_u64().or_else(|| info["gameCreation"].as_u64()).unwrap_or(0);
     let win = info["participants"]
@@ -483,14 +488,45 @@ fn estimate(id: &str, game: &Value, me: &str, scores: &[i32]) -> MmrEstimate {
         .and_then(|p| p["win"].as_bool())
         .unwrap_or(false);
     let players = scores.len() as i32;
-    MmrEstimate {
+    LobbyGame {
         match_id: id.to_string(),
-        queue: info["queueId"].as_u64().unwrap_or(0) as u32,
         played_at: ended / 1000,
         score: if players == 0 { 0 } else { (scores.iter().sum::<i32>() + players / 2) / players },
         players: players as u32,
         win,
     }
+}
+
+/// The games an estimate already holds (an older single-game estimate counts as one).
+fn known_games(m: &MmrEstimate) -> Vec<LobbyGame> {
+    if !m.games.is_empty() || m.match_id.is_empty() {
+        return m.games.clone();
+    }
+    vec![LobbyGame { match_id: m.match_id.clone(), played_at: m.played_at, score: m.score, players: m.players, win: m.win }]
+}
+
+/// Pools the lobbies of `games` (newest first) into one estimate: every ranked player
+/// counts once, so a game with 9 ranked players weighs more than one with 3. Games with
+/// fewer than 3 ranked players are left out; None when no game is left.
+pub fn average(games: Vec<LobbyGame>) -> Option<MmrEstimate> {
+    let newest = games.first()?.clone();
+    let used: Vec<&LobbyGame> = games.iter().filter(|g| g.players >= 3).collect();
+    let players: i64 = used.iter().map(|g| g.players as i64).sum();
+    let score = if players == 0 {
+        0
+    } else {
+        let total: i64 = used.iter().map(|g| g.score as i64 * g.players as i64).sum();
+        ((total + players / 2) / players) as i32
+    };
+    Some(MmrEstimate {
+        match_id: newest.match_id,
+        queue: 420,
+        played_at: newest.played_at,
+        score,
+        players: players as u32,
+        win: newest.win,
+        games,
+    })
 }
 
 const TIERS: [&str; 7] = ["IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND"];
@@ -753,8 +789,23 @@ mod tests {
         assert_eq!(lobby_score(&a), Some(1500));
         assert_eq!(lobby_score(&flex_only), None);
         assert_eq!(lobby_score(&json!([])), None);
-        let e = estimate("EUW1_1", &game, "me", &[1150, 1610]);
-        assert_eq!((e.queue, e.played_at, e.score, e.players, e.win), (420, 1_700_000_000, 1380, 2, true));
-        assert_eq!(estimate("x", &game, "me", &[]).players, 0);
+        let g = lobby_game("EUW1_1", &game, "me", &[1150, 1610]);
+        assert_eq!((g.played_at, g.score, g.players, g.win), (1_700_000_000, 1380, 2, true));
+        assert_eq!(lobby_game("x", &game, "me", &[]).players, 0);
+    }
+
+    #[test]
+    fn mmr_average() {
+        let g = |id: &str, score, players, win| LobbyGame { match_id: id.into(), played_at: 10, score, players, win };
+        // Pooled by player: 9 at 2000 and 3 at 1600 → 1900. The 2-player game is left out.
+        let m = average(vec![g("c", 2000, 9, true), g("b", 1600, 3, false), g("a", 100, 2, false)]).unwrap();
+        assert_eq!((m.match_id.as_str(), m.score, m.players, m.win, m.queue, m.games.len()), ("c", 1900, 12, true, 420, 3));
+        // Too few ranked players in every game: kept, but not worth showing.
+        assert_eq!(average(vec![g("a", 1000, 2, true)]).unwrap().players, 0);
+        assert_eq!(average(Vec::new()), None);
+        // An estimate from an older version counts as its one game.
+        let old = MmrEstimate { match_id: "a".into(), queue: 420, played_at: 5, score: 1200, players: 8, win: true, games: Vec::new() };
+        assert_eq!(known_games(&old), vec![LobbyGame { match_id: "a".into(), played_at: 5, score: 1200, players: 8, win: true }]);
+        assert!(known_games(&MmrEstimate::default()).is_empty());
     }
 }

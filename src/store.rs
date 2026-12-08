@@ -55,7 +55,7 @@ pub struct Settings {
     pub close_to_tray: bool,
     /// Start hidden in the tray.
     pub start_minimized: bool,
-    /// Estimate MMR from the last ranked game on rank refresh (Riot API key).
+    /// Estimate MMR from the last ranked games on rank refresh (Riot API key).
     pub show_mmr: bool,
     pub sync: SyncConfig,
     /// Stats-site buttons shown on each account.

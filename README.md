@@ -151,19 +151,22 @@ Binary: `target\release\lol-login.exe`
 
 ### Estimated MMR
 
-With a Riot API key, each refresh also estimates the account's MMR from its last ranked game
-(Solo/Duo only, never Flex), the way op.gg and DPM.LOL do: the average current Solo/Duo rank of the other players
-in that game. After the LP, the card shows "MMR" with a green up arrow when the lobby was a division
-(100 LP) or more above the account's Solo/Duo rank, a red down arrow when that far below, and ≈ when
-it's within a division (hover it for the estimate). The card's details
-show it as e.g. `MMR ≈ Emerald I`, colored by tier, and explain it on hover (lobby rank with LP, win/loss, how far from your
-rank). Riot doesn't publish MMR, so this is only a guess, based on the players' ranks now (not at
-game time). Unranked players are left out, and at least 3 ranked players are needed.
+With a Riot API key, each refresh also estimates the account's MMR from its last 5 ranked games
+(Solo/Duo only, never Flex): the average current Solo/Duo rank of the other players in those
+games, with every ranked player counting once. Other MMR sites work along the same lines, but
+their exact methods aren't published. After the LP, the card shows "MMR" with a green up arrow
+when the lobbies were a division (100 LP) or more above the account's Solo/Duo rank, a red down
+arrow when that far below, and ≈ when within a division (hover it for the estimate). The card's
+details show it as e.g. `MMR ≈ Emerald I`, colored by tier, and explain it on hover (lobby rank
+with LP, wins/losses in those games, how far from your rank). Riot doesn't publish MMR, so this is
+only a guess, based on the players' ranks now (not at game time). Unranked players are left out,
+and a game counts only with at least 3 ranked players.
 
-A new game costs about 11 extra API requests per account (match + the other players' ranks); the
-launcher spaces requests out to stay within the development key's limits, so refreshing many
-accounts after new games can take a minute or two. Turn it off under Settings → Riot API key →
-**Estimate MMR from the last ranked game**.
+Each new game costs about 10 extra API requests per account (match + the other players' ranks);
+games already looked up aren't fetched again. The first refresh after updating looks up all 5
+games. The launcher spaces requests out to stay within the development key's limits, so
+refreshing many accounts after new games can take a few minutes. Turn it off under Settings →
+Riot API key → **Estimate MMR from the last ranked games**.
 
 ## Updates
 

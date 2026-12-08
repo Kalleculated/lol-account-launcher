@@ -812,7 +812,7 @@ impl App {
                     }
                     s.form = form;
                 }
-                // Estimated MMR from the last ranked game. On error the old one stays.
+                // Estimated MMR from the last ranked games. On error the old one stays.
                 let mut mmr_err = None;
                 if let Ok(s) = &mut res && show_mmr {
                     if s.puuid != puuid {
@@ -1609,12 +1609,19 @@ fn trend_arrow(ui: &mut egui::Ui, up: bool) -> egui::Response {
 
 fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
     let queue = "Solo/Duo";
-    let result = if m.win { "won" } else { "lost" };
+    let used: Vec<_> = m.games.iter().filter(|g| g.players >= 3).collect();
+    let games = match used.len() {
+        // Saved by an older version: from the newest game alone.
+        0 | 1 => format!("your last {queue} game ({}, {})", if m.win { "won" } else { "lost" }, ago(m.played_at)),
+        n => {
+            let wins = used.iter().filter(|g| g.win).count();
+            format!("your last {n} {queue} games ({wins}W {}L, newest {})", n - wins, ago(m.played_at))
+        }
+    };
     let mut t = format!(
-        "Estimated MMR: {}\nAverage rank of the {} ranked players in your last {queue} game ({result}, {}).",
+        "Estimated MMR: {}\nAverage rank of the {} ranked players in {games}.",
         rank::describe(&rank::rank_of_score(m.score)),
         m.players,
-        ago(m.played_at)
     );
     if let Some(r) = own_rank(s, m) {
         let d = m.score - rank::score(r);
@@ -1624,7 +1631,7 @@ fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
             _ => format!("\nAbout {} LP below your {queue} rank.", -d),
         });
     }
-    t.push_str("\nRiot doesn't publish MMR: this is a guess from the players' current ranks, like op.gg or DPM.LOL show.");
+    t.push_str("\nRiot doesn't publish MMR: this is a guess from the players' current ranks, similar to MMR sites.");
     t
 }
 
@@ -2477,11 +2484,11 @@ impl App {
                         }
                     });
                     changed |= ui
-                        .checkbox(&mut s.show_mmr, "Estimate MMR from the last ranked game")
+                        .checkbox(&mut s.show_mmr, "Estimate MMR from the last ranked games")
                         .on_hover_text(
-                            "On refresh, averages the current ranks of the other players in each account's last \
-                             Solo/Duo game, never Flex (like op.gg or DPM.LOL). Needs the key; about 11 extra requests \
-                             per account after a new game, so refreshing many accounts can take a minute or two.",
+                            "On refresh, averages the current ranks of the other players in each account's last 5 \
+                             Solo/Duo games, never Flex. Needs the key; about 10 extra requests per new game \
+                             (all 5 games on the first refresh), so refreshing many accounts can take a few minutes.",
                         )
                         .changed();
 
@@ -3408,7 +3415,7 @@ fn demo_extras(i: usize, now: u64, mut s: RankStats) -> RankStats {
 #[cfg(test)]
 fn demo_mmr(i: usize, now: u64) -> Option<vault::MmrEstimate> {
     let score = [2330, 1180, 0, 2380][i];
-    (i != 2).then(|| vault::MmrEstimate { match_id: format!("EUW1_{i}"), queue: 420, played_at: now - 5_400, score, players: 9, win: i == 0 })
+    (i != 2).then(|| vault::MmrEstimate { match_id: format!("EUW1_{i}"), queue: 420, played_at: now - 5_400, score, players: 9, win: i == 0, games: Vec::new() })
 }
 
 /// Renders assets/icon.svg to assets/icon.ico (16–256 px) and assets/icon.png.

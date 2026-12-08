@@ -72,7 +72,7 @@ pub struct RankStats {
     /// Riot's account id, cached so API refreshes skip the Riot ID lookup.
     pub puuid: String,
     pub checked_at: u64,
-    /// Estimated MMR from the last ranked game (Riot API only).
+    /// Estimated MMR from the last ranked games (Riot API only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmr: Option<MmrEstimate>,
     /// Solo/Duo decay bank as the League client reported it (Diamond and above).
@@ -130,22 +130,40 @@ pub struct DecayBank {
     pub read_at: u64,
 }
 
-/// Riot doesn't publish MMR; like op.gg and DPM.LOL this guesses it from the
-/// average current rank of the other players in the last ranked game.
+/// Riot doesn't publish MMR; like other MMR sites this guesses it from the
+/// average current rank of the other players in the last ranked games.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MmrEstimate {
-    /// Match it was computed from ("EUW1_123…"); a new game replaces it.
+    /// Newest match it includes ("EUW1_123…").
     pub match_id: String,
     /// 420 = Solo/Duo, 440 = Flex.
     pub queue: u32,
-    /// When the game ended (unix seconds).
+    /// When the newest game ended (unix seconds).
     pub played_at: u64,
     /// Average rank on one scale: 100 per division, Iron IV 0 LP = 0, Master 0 LP = 2800.
     pub score: i32,
-    /// Ranked players the average is made of (of the other 9).
+    /// Ranked players the average is made of (all games together).
     pub players: u32,
-    /// Whether the account won that game.
+    /// Whether the account won the newest game.
+    pub win: bool,
+    /// The games averaged, newest first (up to `MMR_GAMES`). Empty in estimates
+    /// saved by older versions, which came from the newest game alone.
+    pub games: Vec<LobbyGame>,
+}
+
+/// Solo/Duo games the MMR estimate averages over.
+pub const MMR_GAMES: usize = 5;
+
+/// One game's lobby: the average current Solo/Duo rank of the other players.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LobbyGame {
+    pub match_id: String,
+    pub played_at: u64,
+    pub score: i32,
+    /// Ranked players of the other 9 (games with fewer than 3 don't count).
+    pub players: u32,
     pub win: bool,
 }
 
