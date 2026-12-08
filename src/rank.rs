@@ -13,6 +13,8 @@ use std::time::{Duration, Instant};
 pub struct ClientInfo {
     pub riot_id: String,
     pub stats: RankStats,
+    /// When the ranked season ends on this account's server.
+    pub season: Option<crate::store::SeasonDates>,
 }
 
 pub(crate) fn agent(insecure_local: bool) -> ureq::Agent {
@@ -146,6 +148,14 @@ pub fn parse_lockfile(s: &str) -> Option<(u16, String)> {
     Some((parts[2].parse().ok()?, parts[3].to_string()))
 }
 
+/// Season end and next start for Solo/Duo from the client's ranked stats
+/// (`seasons.RANKED_SOLO_5x5`, in milliseconds there).
+pub fn season_dates(ranked: &Value) -> Option<crate::store::SeasonDates> {
+    let s = &ranked["seasons"]["RANKED_SOLO_5x5"];
+    let end = s["currentSeasonEnd"].as_u64().filter(|&t| t > 0)? / 1000;
+    Some(crate::store::SeasonDates { end, next_start: s["nextSeasonStart"].as_u64().unwrap_or(0) / 1000 })
+}
+
 pub fn parse_client(me: &Value, ranked: &Value, now: u64) -> Result<ClientInfo> {
     let name = me["gameName"].as_str().unwrap_or_default();
     let tag = me["tagLine"].as_str().unwrap_or_default();
@@ -165,6 +175,7 @@ pub fn parse_client(me: &Value, ranked: &Value, now: u64) -> Result<ClientInfo> 
         .filter(|d| *d >= 0)
         .map(|d| DecayBank { days: d as u32, read_at: now });
     Ok(ClientInfo {
+        season: season_dates(ranked),
         riot_id: if tag.is_empty() { name.to_string() } else { format!("{name}#{tag}") },
         stats: RankStats {
             level: me["summonerLevel"].as_u64().unwrap_or(0) as u32,
@@ -685,6 +696,21 @@ mod tests {
         assert!(parse_client(&json!({}), &ranked, 1).is_err());
         // Gold can't decay: whatever the client says is ignored.
         assert!(info.stats.decay.is_none());
+        assert!(info.season.is_none());
+    }
+
+    #[test]
+    fn season_dates_from_client() {
+        let ranked = json!({"seasons": {
+            "RANKED_SOLO_5x5": {"currentSeasonEnd": 1_799_279_940_000u64, "currentSeasonId": 23, "nextSeasonStart": 1_799_323_200_000u64},
+            "RANKED_TFT": {"currentSeasonEnd": 1_809_489_600_000u64, "nextSeasonStart": 0},
+        }});
+        let d = season_dates(&ranked).unwrap();
+        assert_eq!((d.end, d.next_start), (1_799_279_940, 1_799_323_200));
+        let no_next = json!({"seasons": {"RANKED_SOLO_5x5": {"currentSeasonEnd": 2_000_000u64}}});
+        assert_eq!(season_dates(&no_next).unwrap().next_start, 0);
+        assert!(season_dates(&json!({"seasons": {"RANKED_SOLO_5x5": {"currentSeasonEnd": 0}}})).is_none());
+        assert!(season_dates(&json!({})).is_none());
     }
 
     #[test]

@@ -196,6 +196,8 @@ struct RankShared {
     /// The account the running refresh is on.
     current: String,
     results: Vec<RankResult>,
+    /// Season dates a login read from the League client, with the account's region.
+    season: Option<(String, store::SeasonDates)>,
 }
 
 /// Where a running API refresh stands, for the top bar.
@@ -810,6 +812,7 @@ impl App {
         acc.last_used = Some(store::now());
         let name = acc.display_name().to_string();
         let account_id = acc.id.clone();
+        let region = acc.region.clone();
         let launch_league = self.settings.launch_league;
         let req = riot::LoginRequest {
             username: acc.username.clone(),
@@ -857,11 +860,16 @@ impl App {
                         let res = rank::from_client(Duration::from_secs(180), store::now(), current);
                         // A newer login owns the client now; this result may be for it.
                         if current() {
-                            let (riot_id, stats) = match res {
-                                Ok(info) => (Some(info.riot_id), Ok(info.stats)),
-                                Err(e) => (None, Err(format!("{e:#}"))),
+                            let (riot_id, stats, season) = match res {
+                                Ok(info) => (Some(info.riot_id), Ok(info.stats), info.season),
+                                Err(e) => (None, Err(format!("{e:#}")), None),
                             };
-                            ranks.lock().unwrap().results.push(RankResult { id: account_id, riot_id, stats });
+                            let mut r = ranks.lock().unwrap();
+                            r.results.push(RankResult { id: account_id, riot_id, stats });
+                            if let Some(s) = season {
+                                r.season = Some((region, s));
+                            }
+                            drop(r);
                             ctx.request_repaint();
                         }
                     }
@@ -969,6 +977,13 @@ impl App {
     }
 
     fn poll_ranks(&mut self) {
+        let season = self.ranks.lock().unwrap().season.take();
+        if let Some((region, dates)) = season
+            && self.settings.season.get(&region) != Some(&dates)
+        {
+            self.settings.season.insert(region, dates);
+            self.save_settings();
+        }
         let results = std::mem::take(&mut self.ranks.lock().unwrap().results);
         if results.is_empty() {
             return;
@@ -1657,6 +1672,18 @@ impl eframe::App for App {
                                 let r = ui.label(RichText::new(text).color(color).size(12.0));
                                 if !tip.is_empty() {
                                     r.on_hover_text(tip);
+                                }
+                            }
+                            if let Some(c) = season_countdown(&self.settings.season, store::now()) {
+                                ui.label(RichText::new("·").color(MUTED));
+                                let color = match c.urgency {
+                                    0 => MUTED,
+                                    1 => Color32::from_rgb(230, 175, 80),
+                                    _ => Color32::from_rgb(230, 110, 110),
+                                };
+                                ui.label(RichText::new(c.text).color(color).size(12.0)).on_hover_text(c.tip);
+                                if c.urgency == 2 {
+                                    ui.ctx().request_repaint_after(Duration::from_secs(30));
                                 }
                             }
                         });
@@ -4036,6 +4063,78 @@ fn date_string(secs: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}")
 }
 
+/// Unix seconds → "7 Jan 2027, 00:59" in the PC's time zone (UTC where that can't be read).
+fn local_time(secs: u64) -> String {
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows_sys::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        let t = (secs + 11_644_473_600) * 10_000_000;
+        let ft = FILETIME { dwLowDateTime: t as u32, dwHighDateTime: (t >> 32) as u32 };
+        let mut utc: SYSTEMTIME = std::mem::zeroed();
+        let mut local: SYSTEMTIME = std::mem::zeroed();
+        if FileTimeToSystemTime(&ft, &mut utc) != 0 && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &utc, &mut local) != 0 {
+            let month = MONTHS[(local.wMonth as usize).clamp(1, 12) - 1];
+            return format!("{} {month} {}, {:02}:{:02}", local.wDay, local.wYear, local.wHour, local.wMinute);
+        }
+    }
+    let ymd = date_string(secs);
+    let (y, rest) = ymd.split_at(4);
+    let m: usize = rest[1..3].parse().unwrap_or(1);
+    let d: u32 = rest[4..6].parse().unwrap_or(1);
+    format!("{d} {} {y}, {:02}:{:02} UTC", MONTHS[m.clamp(1, 12) - 1], secs % 86_400 / 3600, secs % 3600 / 60)
+}
+
+/// The status bar's ranked season countdown.
+struct SeasonCountdown {
+    text: String,
+    tip: String,
+    /// 0 more than a week left, 1 within a week, 2 within a day.
+    urgency: u8,
+}
+
+/// "12 days", "5 hours", "3 minutes".
+fn time_left(secs: u64) -> String {
+    let plural = |n: u64, unit: &str| format!("{n} {unit}{}", if n == 1 { "" } else { "s" });
+    match secs {
+        172_800.. => plural(secs / 86_400, "day"),
+        7_200.. => plural(secs / 3_600, "hour"),
+        _ => plural((secs / 60).max(1), "minute"),
+    }
+}
+
+/// Countdown to the soonest ranked season end still ahead, or to the next season's start
+/// between seasons. None when the client never reported dates or they are all past.
+fn season_countdown(seasons: &std::collections::BTreeMap<String, store::SeasonDates>, now: u64) -> Option<SeasonCountdown> {
+    let soonest = |at: fn(&store::SeasonDates) -> u64| seasons.values().map(at).filter(|&t| t > now).min();
+    let (text, urgency) = if let Some(end) = soonest(|d| d.end) {
+        let left = end - now;
+        let urgency = match left {
+            ..86_400 => 2,
+            ..604_800 => 1,
+            _ => 0,
+        };
+        (format!("Ranked season ends in {}", time_left(left)), urgency)
+    } else {
+        (format!("Next ranked season in {}", time_left(soonest(|d| d.next_start)? - now)), 0)
+    };
+    let mut tip: Vec<String> = seasons
+        .iter()
+        .filter(|(_, d)| d.end > now || d.next_start > now)
+        .map(|(region, d)| {
+            let region = if region.is_empty() { "Your server".to_string() } else { region.clone() };
+            let mut line = if d.end > now { format!("{region}: ends {}", local_time(d.end)) } else { format!("{region}: ended") };
+            if d.next_start > now.max(d.end) {
+                line += &format!(", next season starts {}", local_time(d.next_start));
+            }
+            line
+        })
+        .collect();
+    tip.push("Read from the League client when you log in".into());
+    Some(SeasonCountdown { text, tip: tip.join("\n"), urgency })
+}
+
 fn primary_button(text: &str) -> egui::Button<'static> {
     egui::Button::new(RichText::new(text.to_string()).color(ON_ACCENT).bold())
         .fill(ACCENT)
@@ -4766,6 +4865,39 @@ mod tests {
         assert_eq!(date_string(0), "1970-01-01");
         assert_eq!(date_string(951_782_400), "2000-02-29");
         assert_eq!(date_string(1_796_515_200), "2026-12-06");
+    }
+
+    #[test]
+    fn season_countdown_picks_the_next_end() {
+        use store::SeasonDates;
+        let day = 86_400;
+        let now = 1_000 * day;
+        assert!(season_countdown(&Default::default(), now).is_none());
+        let mut s = std::collections::BTreeMap::new();
+        s.insert("EUW".to_string(), SeasonDates { end: now + 30 * day, next_start: now + 31 * day });
+        s.insert("NA".to_string(), SeasonDates { end: now + 5 * day + 3600, next_start: 0 });
+        let c = season_countdown(&s, now).unwrap();
+        assert_eq!(c.text, "Ranked season ends in 5 days");
+        assert_eq!(c.urgency, 1);
+        assert!(c.tip.contains("EUW: ends") && c.tip.contains("next season starts") && c.tip.contains("NA: ends"));
+        // Last day: hours, then minutes.
+        assert_eq!(season_countdown(&s, now + 5 * day - 3 * 3600).unwrap().text, "Ranked season ends in 4 hours");
+        assert_eq!(season_countdown(&s, now + 5 * day - 3 * 3600).unwrap().urgency, 2);
+        assert_eq!(season_countdown(&s, now + 5 * day + 3599).unwrap().text, "Ranked season ends in 1 minute");
+        // NA is over: EUW's end counts, and more than a week out is calm.
+        let c = season_countdown(&s, now + 6 * day).unwrap();
+        assert_eq!((c.text.as_str(), c.urgency), ("Ranked season ends in 24 days", 0));
+        assert!(c.tip.contains("NA: ended") || !c.tip.contains("NA"));
+        // Between seasons: count to the next start; afterwards nothing until the client reports again.
+        assert_eq!(season_countdown(&s, now + 30 * day + 1).unwrap().text, "Next ranked season in 23 hours");
+        assert!(season_countdown(&s, now + 32 * day).is_none());
+    }
+
+    #[test]
+    fn local_time_formats_a_readable_date() {
+        // The hour depends on the PC's time zone, so only the shape is checked.
+        let t = local_time(1_799_279_940);
+        assert!(t.contains("2027,") && t.contains(':'), "{t}");
     }
 
     #[test]

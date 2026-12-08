@@ -73,8 +73,19 @@ pub struct Settings {
     pub auto_lock_mins: u32,
     /// Lock the vault when Windows locks.
     pub lock_with_windows: bool,
-    /// The mastery page lists champions from this level up (highest level on any account); 0 = all.
+    /// The mastery page lists champions from this combined level up; 0 = all.
     pub mastery_min_level: u32,
+    /// When the ranked season ends, by region, as the League client last reported it.
+    pub season: std::collections::BTreeMap<String, SeasonDates>,
+}
+
+/// End of the current ranked Solo/Duo season (or split) and start of the next one, in
+/// unix seconds, read from the League client. `next_start` is 0 when not announced.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SeasonDates {
+    pub end: u64,
+    pub next_start: u64,
 }
 
 impl Default for Settings {
@@ -97,6 +108,7 @@ impl Default for Settings {
             auto_lock_mins: 15,
             lock_with_windows: true,
             mastery_min_level: 7,
+            season: Default::default(),
         }
     }
 }

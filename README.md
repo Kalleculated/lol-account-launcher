@@ -153,6 +153,10 @@ The binary is `target\release\warded.exe`.
   0. The card's details always show the banked days. When the Riot API finds a newer Solo/Duo
   game, Warded adds that game's days: 7 in Diamond (up to 28), 1 in Master and above (up to 14).
   For lower tiers the details say that the rank can't decay.
+- **Season countdown**: at each login with "Start League after login" on, the League client also
+  reports when the ranked season ends on that account's server. The status bar then shows
+  "Ranked season ends in N days". It turns orange in the last week and red on the last day. Hover
+  over it for the exact time per server and when the next season starts.
 - **Details**: click a card outside its buttons, or the arrow on its right, to open the details.
   They show Solo/Duo and Flex (rank, wins and losses, decay, MMR estimate), the LP chart, the
   recent Solo/Duo games (champion, result, K/D/A, CS per minute, length) and the account's note.
