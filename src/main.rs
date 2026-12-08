@@ -114,6 +114,12 @@ struct SettingsUi {
     import_pw: String,
     msg: String,
     msg_ok: bool,
+    /// Section to scroll to, set by the section list.
+    jump: Option<usize>,
+    /// Section in view, marked in the section list.
+    active: usize,
+    /// Set once the page has been shown, so it opens scrolled to the top.
+    shown: bool,
 }
 
 /// A rank lookup finished (from the client after a login, or from the API).
@@ -414,13 +420,7 @@ impl App {
         };
         let mut close = false;
         let mut install = false;
-        egui::Window::new("Update")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([340.0, 0.0])
-            .show(ctx, |ui| {
+        dialog(ctx, "Update available", Vec2::new(340.0, 0.0)).show(ctx, |ui| {
                 if window_header(ui, "Update available") {
                     close = true;
                 }
@@ -1297,7 +1297,13 @@ impl eframe::App for App {
                             );
                             ui.add_space(8.0);
                             if glyph_button(ui, Glyph::Gear, "Settings").clicked() {
-                                self.show_settings = !self.show_settings;
+                                if self.show_settings && self.form.is_none() {
+                                    self.show_settings = false;
+                                    self.settings_ui = SettingsUi::default();
+                                } else {
+                                    self.form = None;
+                                    self.show_settings = true;
+                                }
                             }
                             // Update: accent "Update" pill when a newer release is known,
                             // otherwise a quiet "check for updates" icon.
@@ -1335,6 +1341,8 @@ impl eframe::App for App {
                             ui.add_space(4.0);
                             if accent_button(ui, Glyph::Plus, "Add account", true).clicked() {
                                 self.form = Some(Form { region: "EUW".into(), ..Default::default() });
+                                self.show_settings = false;
+                                self.settings_ui = SettingsUi::default();
                             }
                         }
                     });
@@ -1385,6 +1393,15 @@ impl eframe::App for App {
             egui::CentralPanel::default()
                 .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
                 .show(ui, |ui| self.gate_ui(ui, screen));
+            return;
+        }
+
+        // Settings and the account form are pages in place of the list.
+        if self.form.is_some() || self.show_settings {
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
+                .show(ui, |ui| if self.form.is_some() { self.form_page(ui) } else { self.settings_page(ui) });
+            self.dialogs(&ctx);
             return;
         }
 
@@ -1513,12 +1530,17 @@ impl eframe::App for App {
             Some((_, CardAction::None)) | None => {}
         }
 
-        self.form_window(&ctx);
-        self.settings_window(&ctx);
-        self.update_window(&ctx);
-        self.delete_window(&ctx);
-        self.switch_window(&ctx);
-        self.reunlock_window(&ctx);
+        self.dialogs(&ctx);
+    }
+}
+
+impl App {
+    /// The small popups, shown over whichever page is open.
+    fn dialogs(&mut self, ctx: &egui::Context) {
+        self.update_window(ctx);
+        self.delete_window(ctx);
+        self.switch_window(ctx);
+        self.reunlock_window(ctx);
     }
 }
 
@@ -2404,77 +2426,81 @@ fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Ic
 }
 
 impl App {
-    fn form_window(&mut self, ctx: &egui::Context) {
+    /// Add or edit an account, as a page in place of the account list.
+    fn form_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
         let Some(form) = self.form.as_mut() else { return };
         let editing = form.id.is_some();
-        let mut open = true;
         let mut save = false;
-        let mut cancel = false;
+        let mut cancel = page_title(ui, if editing { "Edit account" } else { "Add account" });
 
-        egui::Window::new(if editing { "Edit account" } else { "Add account" })
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([360.0, 0.0])
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.spacing_mut().item_spacing.y = 6.0;
-                field_label(ui, "Riot ID (shown as the name — filled in after the first login if empty)");
-                ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
-                field_label(ui, "Username");
-                ui.add(text_input(&mut form.username));
-                field_label(ui, if editing { "Password (leave empty to keep)" } else { "Password" });
-                ui.horizontal(|ui| {
-                    let w = ui.available_width() - 40.0;
-                    ui.add_sized([w, 30.0], text_input(&mut form.password).password(!form.show_password));
-                    let tip = if form.show_password { "Hide password" } else { "Show password" };
-                    if glyph_button(ui, if form.show_password { Glyph::EyeOff } else { Glyph::Eye }, tip).clicked() {
-                        form.show_password = !form.show_password;
-                    }
-                });
-                field_label(ui, "Region");
-                egui::ComboBox::from_id_salt("region")
-                    .width(ui.available_width())
-                    .selected_text(if form.region.is_empty() { "—" } else { &form.region })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut form.region, String::new(), "—");
-                        for r in REGIONS {
-                            ui.selectable_value(&mut form.region, r.to_string(), *r);
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.set_width(ui.available_width().min(480.0));
+            egui::Frame::new()
+                .fill(PANEL)
+                .stroke(Stroke::new(1.0, BORDER))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 6.0;
+                    field_label(ui, "Riot ID (shown as the name — filled in after the first login if empty)");
+                    ui.add(text_input(&mut form.riot_id).hint_text("Name#TAG"));
+                    field_label(ui, "Username");
+                    ui.add(text_input(&mut form.username));
+                    field_label(ui, if editing { "Password (leave empty to keep)" } else { "Password" });
+                    ui.horizontal(|ui| {
+                        let w = ui.available_width() - 40.0;
+                        ui.add_sized([w, 30.0], text_input(&mut form.password).password(!form.show_password));
+                        let tip = if form.show_password { "Hide password" } else { "Show password" };
+                        if glyph_button(ui, if form.show_password { Glyph::EyeOff } else { Glyph::Eye }, tip).clicked() {
+                            form.show_password = !form.show_password;
                         }
                     });
-                field_label(ui, "Note");
-                ui.add(text_input(&mut form.note).hint_text("optional, e.g. Main, Smurf…"));
+                    field_label(ui, "Region");
+                    egui::ComboBox::from_id_salt("region")
+                        .width(ui.available_width())
+                        .selected_text(if form.region.is_empty() { "—" } else { &form.region })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut form.region, String::new(), "—");
+                            for r in REGIONS {
+                                ui.selectable_value(&mut form.region, r.to_string(), *r);
+                            }
+                        });
+                    field_label(ui, "Note");
+                    ui.add(text_input(&mut form.note).hint_text("optional, e.g. Main, Smurf…"));
 
-                if !form.error.is_empty() {
-                    ui.add_space(4.0);
-                    ui.label(RichText::new(&form.error).color(DANGER));
-                }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add(primary_button("Save")).clicked() {
-                        save = true;
+                    if !form.error.is_empty() {
+                        ui.add_space(4.0);
+                        ui.label(RichText::new(&form.error).color(DANGER));
                     }
-                    if ui.add(secondary_button("Cancel")).clicked() {
-                        cancel = true;
-                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if ui.add(primary_button("Save")).clicked() {
+                            save = true;
+                        }
+                        if ui.add(secondary_button("Cancel")).clicked() {
+                            cancel = true;
+                        }
+                    });
                 });
-                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    save = true;
-                }
-            });
+        });
+        if !egui::Popup::is_any_open(&ctx) && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+            save = true;
+        }
 
         if save {
             self.save_form();
-        } else if cancel || !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        } else if cancel || esc_pressed(&ctx) {
             self.form = None;
         }
     }
 
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_settings {
-            return;
-        }
-        let mut open = true;
+    /// Settings as a page in place of the account list. Wide windows get a
+    /// section list on the left that jumps to a section and marks the one in view.
+    fn settings_page(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let mut back = page_title(ui, "Settings");
         let mut changed = false;
         let mut action = None;
         let sync_on = self.settings.sync.enabled();
@@ -2487,22 +2513,33 @@ impl App {
         let mut autostart = self.autostart;
         let s = &mut self.settings;
         let su = &mut self.settings_ui;
-        // Fill most of the app window instead of a small fixed box.
-        let screen = ctx.content_rect();
-        let width = (screen.width() - 40.0).clamp(300.0, 620.0);
-        let height = (screen.height() - 60.0).max(240.0);
-        egui::Window::new("Settings")
-            .title_bar(false)
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([width, height])
-            .show(ctx, |ui| {
-                if window_header(ui, "Settings") {
-                    open = false;
-                }
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+
+        if !su.msg.is_empty() {
+            ui.label(RichText::new(&su.msg).color(if su.msg_ok { TEAL } else { DANGER }));
+            ui.add_space(6.0);
+        }
+
+        let wide = ui.available_width() >= 620.0;
+        let jump = su.jump.take();
+        let active = su.active;
+        let opening = !std::mem::replace(&mut su.shown, true);
+        let mut nav_jump = None;
+        let mut tops = [f32::INFINITY; SETTINGS_SECTIONS.len()];
+        let mut view_top = 0.0;
+
+        let mut body = |ui: &mut egui::Ui, tops: &mut [f32; SETTINGS_SECTIONS.len()], view_top: &mut f32| {
+            let mut area = egui::ScrollArea::vertical().auto_shrink([false, false]);
+            if opening {
+                area = area.vertical_scroll_offset(0.0);
+            }
+            area.show(ui, |ui| {
+                *view_top = ui.clip_rect().top();
+                ui.set_width(ui.available_width() - 8.0);
+                let mut section = |ui: &mut egui::Ui, i: usize, add: &mut dyn FnMut(&mut egui::Ui)| {
+                    tops[i] = settings_section(ui, SETTINGS_SECTIONS[i], jump == Some(i), add);
+                };
+
+                section(ui, 0, &mut |ui| {
                     field_label(ui, "RiotClientServices.exe (empty = auto-detect)");
                     changed |= ui
                         .add(text_input(&mut s.riot_client_path).hint_text(r"C:\Riot Games\Riot Client\RiotClientServices.exe"))
@@ -2525,10 +2562,9 @@ impl App {
                             action = Some(SettingsAction::Autostart(autostart));
                         }
                     }
+                });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(RichText::new("Cloud sync (GitHub)").color(TEXT).bold());
+                section(ui, 1, &mut |ui| {
                     if sync_on {
                         let when = last_sync.map(ago).unwrap_or_else(|| "never".into());
                         ui.label(RichText::new(format!("Synced with {repo} — last sync {when}")).color(TEXT).size(12.0));
@@ -2554,39 +2590,36 @@ impl App {
                         ui.add(text_input(&mut su.repo).hint_text("yourname/lol-vault"));
                         field_label(ui, "GitHub token");
                         ui.add(text_input(&mut su.token).password(true));
+                        ui.add_space(4.0);
                         if ui.add(primary_button("Connect & sync")).clicked() {
                             action = Some(SettingsAction::Connect);
                         }
                     }
+                });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(RichText::new("Master password").color(TEXT).bold());
+                section(ui, 2, &mut |ui| {
                     field_label(ui, "Current");
                     ui.add(text_input(&mut su.old_pw).password(true));
                     field_label(ui, "New");
                     ui.add(text_input(&mut su.new_pw).password(true));
                     field_label(ui, "Confirm new");
                     ui.add(text_input(&mut su.new_pw2).password(true));
+                    ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         if ui.add(secondary_button("Change password")).clicked() {
                             action = Some(SettingsAction::ChangePassword);
                         }
-                        if remembered && ui.add(secondary_button("Forget this PC")).on_hover_text("Ask for the master password on every start").clicked() {
+                        if remembered
+                            && ui.add(secondary_button("Forget this PC")).on_hover_text("Ask for the master password on every start").clicked()
+                        {
                             action = Some(SettingsAction::Forget);
                         }
                     });
+                });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(RichText::new("Profile links").color(TEXT).bold());
+                section(ui, 3, &mut |ui| {
                     ui.label(
-                        RichText::new(
-                            "Buttons next to Play that open the account on these sites. \
-                             Shown for accounts with a Riot ID (and a region, except DPM).",
-                        )
-                        .color(MUTED)
-                        .size(11.5),
+                        RichText::new("Shown for accounts with a Riot ID (and a region, except DPM).").color(MUTED).size(11.5),
                     );
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing.x = 14.0;
@@ -2594,10 +2627,9 @@ impl App {
                             changed |= ui.checkbox(s.links.get_mut(site), site.name()).changed();
                         }
                     });
+                });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(RichText::new("Riot API key (rank refresh)").color(TEXT).bold());
+                section(ui, 4, &mut |ui| {
                     ui.label(
                         RichText::new(
                             "Optional. Without a key, rank and level update whenever you log in with \
@@ -2631,10 +2663,9 @@ impl App {
                              (all 5 games on the first refresh), so refreshing many accounts can take a few minutes.",
                         )
                         .changed();
+                });
 
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.label(RichText::new("Backup").color(TEXT).bold());
+                section(ui, 5, &mut |ui| {
                     ui.label(
                         RichText::new(
                             "Export writes an encrypted copy of the vault (same master password). \
@@ -2661,22 +2692,57 @@ impl App {
                             }
                         });
                     }
-
-                    if !su.msg.is_empty() {
-                        ui.add_space(4.0);
-                        ui.label(RichText::new(&su.msg).color(if su.msg_ok { TEAL } else { DANGER }));
-                    }
-                    ui.add_space(8.0);
+                    ui.add_space(4.0);
                     ui.label(RichText::new(format!("Local files: {}", dir.display())).color(MUTED).size(11.5));
                 });
+
+                // Room for the last section to scroll up to the top, so the
+                // section list can jump to it.
+                let last = tops[SETTINGS_SECTIONS.len() - 1];
+                let used = ui.cursor().top() - last;
+                ui.add_space((ui.clip_rect().height() - used).max(0.0));
             });
+        };
+
+        if wide {
+            let size = ui.available_size();
+            ui.horizontal_top(|ui| {
+                ui.allocate_ui_with_layout(Vec2::new(170.0, size.y), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
+                    for (i, (title, _)) in SETTINGS_SECTIONS.iter().enumerate() {
+                        if nav_item(ui, title, i == active).clicked() {
+                            nav_jump = Some(i);
+                        }
+                    }
+                });
+                ui.add_space(16.0);
+                ui.allocate_ui_with_layout(ui.available_size(), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    body(ui, &mut tops, &mut view_top)
+                });
+            });
+        } else {
+            body(ui, &mut tops, &mut view_top);
+        }
+        // The section in view: the last one whose title has reached the top.
+        drop(body);
+        let su = &mut self.settings_ui;
+        su.active = tops.iter().rposition(|&t| t <= view_top + 24.0).unwrap_or(0);
+        if let Some(i) = jump {
+            // Until the scroll lands, keep the clicked section marked.
+            su.active = i;
+        }
+        if nav_jump.is_some() {
+            su.jump = nav_jump;
+        }
+
         if changed {
             self.save_settings();
         }
         if let Some(a) = action {
-            self.settings_action(a, ctx);
+            self.settings_action(a, &ctx);
         }
-        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        back |= esc_pressed(&ctx);
+        if back {
             self.show_settings = false;
             self.settings_ui = SettingsUi::default();
         }
@@ -2861,12 +2927,10 @@ impl App {
         let Some(id) = self.confirm_switch.clone() else { return };
         let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
         let mut decision = None;
-        egui::Window::new("Game running")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([360.0, 0.0])
-            .show(ctx, |ui| {
+        dialog(ctx, "Game running", Vec2::new(360.0, 0.0)).show(ctx, |ui| {
+                if window_header(ui, "Game running") {
+                    decision = Some(false);
+                }
                 ui.label(
                     RichText::new(format!(
                         "A League game is running. Switching to \"{name}\" closes the game and the Riot Client. Continue?"
@@ -2903,11 +2967,10 @@ impl App {
         let Some(id) = self.confirm_delete.clone() else { return };
         let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
         let mut decision = None;
-        egui::Window::new("Delete account")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
+        dialog(ctx, "Delete account", Vec2::new(320.0, 0.0)).show(ctx, |ui| {
+                if window_header(ui, "Delete account") {
+                    decision = Some(false);
+                }
                 ui.label(RichText::new(format!("Delete \"{name}\" and its saved password?")).color(TEXT));
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
@@ -2935,12 +2998,10 @@ impl App {
         let Some(r) = self.reunlock.as_mut() else { return };
         let mut submit = false;
         let mut cancel = false;
-        egui::Window::new("Master password changed")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
-            .fixed_size([360.0, 0.0])
-            .show(ctx, |ui| {
+        dialog(ctx, "Master password changed", Vec2::new(360.0, 0.0)).show(ctx, |ui| {
+                if window_header(ui, "Master password changed") {
+                    cancel = true;
+                }
                 ui.label(
                     RichText::new(
                         "The vault on GitHub uses a different master password. \
@@ -3063,6 +3124,8 @@ fn secondary_button(text: &str) -> egui::Button<'static> {
 /// Title row with a large close button that turns red on hover; the whole
 /// button area is clickable. Returns true when it was clicked.
 fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
+    // Text in dialogs isn't selectable, so dragging it moves the dialog.
+    ui.style_mut().interaction.selectable_labels = false;
     let mut clicked = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(title).size(16.0).color(TEXT).bold());
@@ -3079,6 +3142,102 @@ fn window_header(ui: &mut egui::Ui, title: &str) -> bool {
     });
     ui.separator();
     clicked
+}
+
+/// A dialog in the style of the settings window: no system title bar (the
+/// content starts with [`window_header`]), opens centered, and can be dragged
+/// by its header or background. It re-centers each time it opens.
+fn dialog(ctx: &egui::Context, title: &'static str, size: Vec2) -> egui::Window<'static> {
+    let seen = egui::Id::unique(("dialog-seen", title));
+    let pass = ctx.cumulative_pass_nr();
+    // Not shown in the previous pass → it was just opened.
+    let fresh = ctx.data(|d| d.get_temp::<u64>(seen)).is_none_or(|prev| prev + 1 < pass);
+    ctx.data_mut(|d| d.insert_temp(seen, pass));
+    let center = ctx.content_rect().center();
+    let window = egui::Window::new(title)
+        .id(egui::Id::unique(("dialog", title)))
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .pivot(egui::Align2::CENTER_CENTER)
+        .default_pos(center)
+        .fixed_size(size);
+    if fresh { window.current_pos(center) } else { window }
+}
+
+/// Escape, unless it is closing an open dropdown.
+fn esc_pressed(ctx: &egui::Context) -> bool {
+    !egui::Popup::is_any_open(ctx) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
+}
+
+/// Back arrow and a large title at the top of a page. Returns true when the
+/// arrow was clicked.
+fn page_title(ui: &mut egui::Ui, title: &str) -> bool {
+    let back = ui
+        .horizontal(|ui| {
+            let back = glyph_button(ui, Glyph::Back, "Back (Esc)").clicked();
+            ui.add_space(2.0);
+            ui.add(egui::Label::new(RichText::new(title).size(22.0).color(TEXT).bold()).selectable(false));
+            back
+        })
+        .inner;
+    ui.add_space(14.0);
+    back
+}
+
+/// Settings sections: title and one line on what is in it.
+const SETTINGS_SECTIONS: [(&str, &str); 6] = [
+    ("General", "Riot Client, startup and the account list"),
+    ("Cloud sync", "Keep the vault in a private GitHub repo"),
+    ("Master password", "The password that unlocks the vault"),
+    ("Profile links", "Buttons next to Play that open the account on stats sites"),
+    ("Riot API", "Rank refresh and MMR estimate"),
+    ("Backup", "Export or import an encrypted copy of the vault"),
+];
+
+/// A settings section: title, a line under it, and its rows on a panel.
+/// Returns the y of the title, for the section list.
+fn settings_section(ui: &mut egui::Ui, (title, sub): (&str, &str), jump: bool, add: &mut dyn FnMut(&mut egui::Ui)) -> f32 {
+    let top = ui.cursor().top();
+    let r = ui.add(egui::Label::new(RichText::new(title).size(17.0).color(TEXT).bold()).selectable(false));
+    if jump {
+        r.scroll_to_me(Some(egui::Align::TOP));
+    }
+    ui.label(RichText::new(sub).color(MUTED).size(12.5));
+    ui.add_space(6.0);
+    egui::Frame::new()
+        .fill(PANEL)
+        .stroke(Stroke::new(1.0, BORDER))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::same(16))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+            add(ui);
+        });
+    ui.add_space(24.0);
+    top
+}
+
+/// One row of the settings section list; the current one is highlighted.
+fn nav_item(ui: &mut egui::Ui, title: &str, active: bool) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 34.0), egui::Sense::click());
+    let hot = resp.hovered();
+    if active || hot {
+        ui.painter().rect_filled(rect, CornerRadius::same(8), if active { CHIP } else { CARD_HOVER });
+    }
+    if active {
+        let bar = egui::Rect::from_min_size(rect.min + Vec2::new(0.0, 9.0), Vec2::new(3.0, rect.height() - 18.0));
+        ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT);
+    }
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let text = RichText::new(title).size(13.5).color(if active || hot { TEXT } else { MUTED });
+    let text = if active { text.bold() } else { text };
+    let galley = egui::WidgetText::from(text).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+    ui.painter().galley(egui::pos2(rect.left() + 14.0, rect.center().y - galley.size().y / 2.0), galley, TEXT);
+    resp
 }
 
 /// Small grey caps header above a group of rows, e.g. "ACCOUNTS 4".
@@ -3107,6 +3266,8 @@ enum Glyph {
     Star(bool),
     /// Points down (fold out) or up (fold in).
     Chevron(bool),
+    /// Arrow pointing left.
+    Back,
 }
 
 /// Paints `g` centred on `c`; `r` is roughly half the icon's size.
@@ -3138,6 +3299,10 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, g: Glyph, col: Color32)
             let s = if up { -1.0 } else { 1.0 };
             let pts = vec![c + vec2(-0.6 * r, -0.3 * r * s), c + vec2(0.0, 0.3 * r * s), c + vec2(0.6 * r, -0.3 * r * s)];
             p.add(Shape::line(pts, st));
+        }
+        Glyph::Back => {
+            p.line_segment([c + vec2(-0.8 * r, 0.0), c + vec2(0.8 * r, 0.0)], st);
+            p.add(Shape::line(vec![c + vec2(-0.1 * r, -0.7 * r), c + vec2(-0.8 * r, 0.0), c + vec2(-0.1 * r, 0.7 * r)], st));
         }
         Glyph::Dots => {
             for dx in [-0.75, 0.0, 0.75] {
