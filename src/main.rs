@@ -1838,6 +1838,13 @@ fn form_dots(ui: &mut egui::Ui, form: &[vault::FormGame]) -> egui::Response {
     resp
 }
 
+/// A "·" separator drawn as a dot on the same line as [`form_dots`]: the font's
+/// own middle dot sits lower, at the middle of the lowercase letters.
+fn sep_dot(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(4.0, 12.0), egui::Sense::hover());
+    ui.painter().circle_filled(rect.center(), 1.2, MUTED);
+}
+
 /// The card shows the decay warning from this many days left.
 const DECAY_WARN_DAYS: u32 = 7;
 
@@ -1980,7 +1987,7 @@ fn account_card(
                         }
                         if let Some(s) = &acc.stats {
                             if !acc.region.is_empty() {
-                                ui.label(RichText::new("·").color(MUTED).size(12.0));
+                                sep_dot(ui);
                             }
                             let shown = s.solo.as_ref().or(s.flex.as_ref());
                             let tier = shown.map(|r| r.tier.as_str()).unwrap_or("");
@@ -1997,7 +2004,7 @@ fn account_card(
                             }
                             // "· MMR [crest] III": the estimated rank without LP, like the open card; hover for the rest.
                             if let Some(m) = mmr_of(s).filter(|_| show_mmr) {
-                                ui.label(RichText::new("·").color(MUTED).size(12.0));
+                                sep_dot(ui);
                                 let r = rank::rank_of_score(m.score);
                                 let label = ui.label(RichText::new("MMR").color(MUTED).size(11.0));
                                 crest_image(ui, icons, &r.tier, 16.0);
@@ -2011,7 +2018,7 @@ fn account_card(
                                     1..=3 => (format!("Decay in {left}d"), Color32::from_rgb(230, 110, 110)),
                                     _ => (format!("Decay in {left}d"), Color32::from_rgb(230, 175, 80)),
                                 };
-                                ui.label(RichText::new("·").color(MUTED).size(12.0));
+                                sep_dot(ui);
                                 ui.label(RichText::new(text).color(color).size(12.0).bold());
                             }
                         }
@@ -2117,17 +2124,19 @@ fn account_details(ui: &mut egui::Ui, acc: &VaultAccount, show_mmr: bool, icons:
         Some(s) => {
             if ui.available_width() >= 600.0 {
                 ui.horizontal_top(|ui| {
-                    ui.vertical(|ui| {
+                    let card = ui.vertical(|ui| {
                         ui.set_width(280.0);
                         ranked_card(ui, s, show_mmr, now, icons);
                     });
                     ui.add_space(12.0);
-                    ui.vertical(|ui| games_list(ui, &s.form, icons));
+                    // The games end level with the bottom of the ranked card.
+                    let height = card.response.rect.height();
+                    ui.vertical(|ui| games_list(ui, &s.form, icons, Some(height)));
                 });
             } else {
                 ranked_card(ui, s, show_mmr, now, icons);
                 ui.add_space(12.0);
-                games_list(ui, &s.form, icons);
+                games_list(ui, &s.form, icons, None);
             }
         }
     }
@@ -2314,8 +2323,12 @@ fn rank_stat(ui: &mut egui::Ui, name: &str, r: &vault::Rank, trend: Option<bool>
 }
 
 /// One row per recent Solo/Duo game: champion, result, K/D/A, CS, length, when.
-fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Icons) {
+/// With `fit`, the rows grow so the list ends that far below its top.
+fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Icons, fit: Option<f32>) {
+    const ROW: f32 = 36.0; // 26 content + 2 × 5 margin
+    const GAP: f32 = 4.0;
     let ctx = ui.ctx().clone();
+    let top = ui.cursor().top();
     detail_heading(ui, "RECENT SOLO/DUO GAMES");
     if form.is_empty() {
         ui.label(
@@ -2323,15 +2336,21 @@ fn games_list(ui: &mut egui::Ui, form: &[vault::FormGame], icons: &mut icons::Ic
         );
         return;
     }
+    // Spread the room left under the heading: whole pixels onto each row's
+    // margin, the rest into the gaps, so the last row ends exactly at `fit`.
+    let n = form.len() as f32;
+    let room = fit.map_or(0.0, |h| h - (ui.cursor().top() - top) - (n * ROW + (n - 1.0) * GAP)).max(0.0);
+    let pad = ((room / n / 2.0).floor()).min(20.0);
+    let gap = if n > 1.0 { GAP + (room - 2.0 * pad * n) / (n - 1.0) } else { GAP };
     // One tinted row per game, blue for a win and red for a loss, like DPM.
-    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.spacing_mut().item_spacing.y = gap;
     for g in form {
         let (result, color, fill) = match (g.remake, g.win) {
             (true, _) => ("Remake", MUTED, PANEL),
             (_, true) => ("Win", ACCENT, WIN_BG),
             _ => ("Loss", DANGER, LOSS_BG),
         };
-        egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 5)).show(ui, |ui| {
+        egui::Frame::new().fill(fill).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(8, 5 + pad as i8)).show(ui, |ui| {
             ui.set_width(ui.available_width());
             // Drop the less important columns when the row is narrow (details beside the ranked card).
             let w = ui.available_width();
