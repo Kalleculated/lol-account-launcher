@@ -148,6 +148,22 @@ impl ImportRow {
     }
 }
 
+/// How long the Undo toast stays after a delete.
+const UNDO_TIME: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// Accounts just deleted, kept until the toast goes away.
+struct Undo {
+    accounts: Vec<VaultAccount>,
+    until: std::time::Instant,
+}
+
+/// What the select bar does to the ticked accounts.
+enum Bulk {
+    Delete,
+    Region(String),
+    Pin(bool),
+}
+
 /// A rank lookup finished (from the client after a login, or from the API).
 struct RankResult {
     id: String,
@@ -216,7 +232,10 @@ struct App {
     /// The bulk import page, shown in place of the list while Some.
     import_ui: Option<ImportUi>,
     settings_ui: SettingsUi,
-    confirm_delete: Option<String>,
+    /// Accounts ticked for a bulk action; the list is in select mode while not empty.
+    chosen: Vec<String>,
+    /// The accounts deleted last, for a few seconds, so the delete can be undone.
+    undo: Option<Undo>,
     /// A game is running: ask before closing it to switch to this account.
     confirm_switch: Option<String>,
     reunlock: Option<Reunlock>,
@@ -265,7 +284,8 @@ impl App {
             show_settings: false,
             import_ui: None,
             settings_ui: SettingsUi::default(),
-            confirm_delete: None,
+            chosen: Vec::new(),
+            undo: None,
             confirm_switch: None,
             reunlock: None,
             ranks: Arc::new(Mutex::new(RankShared::default())),
@@ -520,7 +540,8 @@ impl App {
         self.form = None;
         self.form_open = false;
         self.reunlock = None;
-        self.confirm_delete = None;
+        self.chosen.clear();
+        self.drop_undo();
         self.confirm_switch = None;
         self.show_settings = false;
         self.settings_ui = SettingsUi::default();
@@ -1011,11 +1032,125 @@ impl App {
         self.persist();
     }
 
-    fn delete(&mut self, id: &str) {
-        self.vault.delete(id, store::now());
-        if let Some(i) = self.settings.expanded.iter().position(|e| e == id) {
-            self.settings.expanded.remove(i);
-            self.save_settings();
+    /// Delete accounts right away, keeping a copy for a few seconds so the
+    /// toast's Undo (or Ctrl+Z) can bring them back.
+    fn delete(&mut self, ids: &[String]) {
+        let now = store::now();
+        let kept: Vec<VaultAccount> = ids.iter().filter_map(|id| self.vault.get(id).cloned()).collect();
+        if kept.is_empty() {
+            return;
+        }
+        for a in &kept {
+            self.vault.delete(&a.id, now);
+        }
+        self.settings.expanded.retain(|e| !ids.contains(e));
+        self.chosen.retain(|e| !ids.contains(e));
+        self.drop_undo();
+        self.undo = Some(Undo { accounts: kept, until: std::time::Instant::now() + UNDO_TIME });
+        self.persist();
+    }
+
+    /// Bring the last deleted accounts back.
+    fn undo_delete(&mut self) {
+        let Some(mut u) = self.undo.take() else { return };
+        let now = store::now();
+        let n = u.accounts.len();
+        for mut a in u.accounts.drain(..) {
+            a.deleted = false;
+            a.updated_at = now;
+            self.vault.upsert(a);
+        }
+        self.persist();
+        self.set_status(Status::Ok(if n == 1 { "Account restored".into() } else { format!("{n} accounts restored") }));
+    }
+
+    /// Forget the copies kept for undo, wiping their passwords.
+    fn drop_undo(&mut self) {
+        if let Some(mut u) = self.undo.take() {
+            for a in &mut u.accounts {
+                zeroize::Zeroize::zeroize(&mut a.password);
+            }
+        }
+    }
+
+    /// The "Deleted … Undo" toast at the bottom of the list, and its Ctrl+Z.
+    fn undo_toast(&mut self, ctx: &egui::Context, area: egui::Rect) {
+        let Some(u) = &self.undo else { return };
+        let left = u.until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            self.drop_undo();
+            return;
+        }
+        let text = match u.accounts.as_slice() {
+            [a] => format!("Deleted \"{}\"", if a.label.is_empty() { &a.username } else { &a.label }),
+            all => format!("Deleted {} accounts", all.len()),
+        };
+        let mut undo = !ctx.egui_wants_keyboard_input()
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z));
+        egui::Area::new(egui::Id::unique("undo-toast"))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::CENTER_BOTTOM)
+            .fixed_pos(area.center_bottom() - Vec2::new(0.0, 18.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(CHIP)
+                    .stroke(Stroke::new(1.0, BORDER))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(text).color(TEXT));
+                            ui.add_space(12.0);
+                            let b = ui.add(egui::Label::new(RichText::new("Undo").color(ACCENT).strong()).sense(egui::Sense::click()));
+                            if b.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                                undo = true;
+                            }
+                            ui.label(RichText::new("Ctrl+Z").color(MUTED).size(12.0));
+                        });
+                    });
+            });
+        if undo {
+            self.undo_delete();
+        } else {
+            ctx.request_repaint_after(left);
+        }
+    }
+
+    /// Apply one of the select bar's actions to the ticked accounts.
+    fn bulk(&mut self, action: Bulk) {
+        let ids = self.chosen.clone();
+        match action {
+            Bulk::Delete => {
+                self.delete(&ids);
+                self.chosen.clear();
+                return;
+            }
+            Bulk::Region(r) => {
+                for id in &ids {
+                    if let Some(a) = self.vault.get_mut(id) {
+                        if a.region != r {
+                            a.region = r.clone();
+                            // A cached account id is only valid for its region.
+                            if let Some(s) = a.stats.as_mut() {
+                                s.puuid.clear();
+                            }
+                            a.updated_at = store::now();
+                        }
+                    }
+                }
+                let n = ids.len();
+                self.set_status(Status::Ok(format!("Region set to {r} for {n} account{}", if n == 1 { "" } else { "s" })));
+            }
+            Bulk::Pin(pin) => {
+                for id in &ids {
+                    if let Some(a) = self.vault.get_mut(id) {
+                        if a.pinned != pin {
+                            a.pinned = pin;
+                            a.updated_at = store::now();
+                        }
+                    }
+                }
+            }
         }
         self.persist();
     }
@@ -1455,9 +1590,14 @@ impl eframe::App for App {
         // The card being edited, kept bright while the rest of the list is dimmed.
         let editing = self.form.as_ref().and_then(|f| f.id.clone());
         let mut editing_rect = None;
+        let mut select_all = false;
+        let mut bulk: Option<Bulk> = None;
+        let mut toggle: Option<String> = None;
         let list_area = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
+                let selecting = !self.chosen.is_empty();
+                if !selecting {
                 let mut sort = self.settings.sort;
                 let search = ui
                     .horizontal(|ui| {
@@ -1492,6 +1632,47 @@ impl eframe::App for App {
                 if search.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     self.search.clear();
                 }
+                } else {
+                    // Select mode: the bulk actions take the search row's place.
+                    ui.horizontal(|ui| {
+                        ui.set_min_height(36.0);
+                        let n = self.chosen.len();
+                        ui.label(RichText::new(format!("{n} selected")).color(TEXT).strong().size(14.5));
+                        ui.add_space(6.0);
+                        if ui.link("Select all").clicked() {
+                            select_all = true;
+                        }
+                        ui.add_space(10.0);
+                        let mut region = String::new();
+                        egui::ComboBox::from_id_salt("bulk-region")
+                            .selected_text(RichText::new("Set region").color(TEXT))
+                            .width(110.0)
+                            .show_ui(ui, |ui| {
+                                for r in REGIONS {
+                                    ui.selectable_value(&mut region, r.to_string(), *r);
+                                }
+                            });
+                        if !region.is_empty() {
+                            bulk = Some(Bulk::Region(region));
+                        }
+                        let all_pinned = self.chosen.iter().all(|id| self.vault.get(id).is_some_and(|a| a.pinned));
+                        if ui.add(secondary_button(if all_pinned { "Unpin" } else { "Pin" })).clicked() {
+                            bulk = Some(Bulk::Pin(!all_pinned));
+                        }
+                        let del = egui::Button::new(RichText::new("Delete").color(Color32::WHITE))
+                            .fill(DANGER)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(90.0, 32.0));
+                        if ui.add(del).on_hover_text("Can be undone for a few seconds").clicked() {
+                            bulk = Some(Bulk::Delete);
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(secondary_button("Done")).on_hover_text("Leave select mode (Esc)").clicked() {
+                                self.chosen.clear();
+                            }
+                        });
+                    });
+                }
                 ui.add_space(14.0);
 
                 if self.vault.live_count() == 0 {
@@ -1508,6 +1689,9 @@ impl eframe::App for App {
                 let mut accounts: Vec<&VaultAccount> = self.vault.live().filter(|a| matches_search(a, &q)).collect();
                 // The pinned group is split off below, keeping this order.
                 sort_accounts(&mut accounts, self.settings.sort);
+                if select_all {
+                    self.chosen = accounts.iter().map(|a| a.id.clone()).collect();
+                }
 
                 if accounts.is_empty() {
                     ui.add_space(40.0);
@@ -1542,9 +1726,43 @@ impl eframe::App for App {
                                             &mut self.icons,
                                         )
                                     });
-                                    let a = card.inner;
+                                    let mut a = card.inner;
+                                    let rect = card.response.rect;
                                     if selected {
-                                        editing_rect = Some(card.response.rect.intersect(ui.clip_rect()));
+                                        editing_rect = Some(rect.intersect(ui.clip_rect()));
+                                    }
+                                    if selecting {
+                                        // The whole card toggles it; its own buttons are covered.
+                                        a = CardAction::None;
+                                        let hit = ui
+                                            .interact(rect, ui.make_persistent_id(("pick", &acc.id)), egui::Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        if hit.clicked() {
+                                            toggle = Some(acc.id.clone());
+                                        }
+                                        let checked = self.chosen.contains(&acc.id);
+                                        let painter = ui.painter_at(rect);
+                                        if checked {
+                                            painter.rect_stroke(
+                                                rect.shrink(0.5),
+                                                CornerRadius::same(10),
+                                                Stroke::new(1.5, ACCENT),
+                                                egui::StrokeKind::Inside,
+                                            );
+                                        }
+                                        let c = rect.right_top() + Vec2::new(-18.0, 18.0);
+                                        if checked {
+                                            painter.circle_filled(c, 9.0, ACCENT);
+                                            paint_glyph(&painter, c, 5.0, Glyph::Check, ON_ACCENT);
+                                        } else {
+                                            painter.circle(c, 9.0, CARD, Stroke::new(1.5, MUTED));
+                                        }
+                                    } else if ui.input(ctrl_clicked)
+                                        && ui.rect_contains_pointer(rect)
+                                    {
+                                        // Ctrl+click starts select mode with this account.
+                                        a = CardAction::None;
+                                        toggle = Some(acc.id.clone());
                                     }
                                     if !matches!(a, CardAction::None) {
                                         card_action = Some((acc.id.clone(), a));
@@ -1571,7 +1789,8 @@ impl eframe::App for App {
                     self.form_open = true;
                 }
             }
-            Some((id, CardAction::Delete)) => self.confirm_delete = Some(id),
+            Some((id, CardAction::Delete)) => self.delete(&[id]),
+            Some((id, CardAction::Select)) => self.chosen.push(id),
             Some((id, CardAction::Pin)) => self.toggle_pin(&id),
             Some((id, CardAction::Copy(what))) => self.copy(&id, what),
             Some((id, CardAction::Toggle)) => {
@@ -1587,6 +1806,22 @@ impl eframe::App for App {
             Some((_, CardAction::None)) | None => {}
         }
 
+        if let Some(id) = toggle {
+            match self.chosen.iter().position(|c| *c == id) {
+                Some(i) => {
+                    self.chosen.remove(i);
+                }
+                None => self.chosen.push(id),
+            }
+        }
+        if !self.chosen.is_empty() && !self.form_open && esc_pressed(&ctx) {
+            self.chosen.clear();
+        }
+        if let Some(a) = bulk {
+            self.bulk(a);
+        }
+        self.undo_toast(&ctx, list_area.response.rect);
+
         self.form_drawer(&ctx, list_area.response.rect, editing_rect);
         self.dialogs(&ctx);
     }
@@ -1596,7 +1831,6 @@ impl App {
     /// The small popups, shown over whichever page is open.
     fn dialogs(&mut self, ctx: &egui::Context) {
         self.update_window(ctx);
-        self.delete_window(ctx);
         self.switch_window(ctx);
         self.reunlock_window(ctx);
     }
@@ -1607,6 +1841,8 @@ enum CardAction {
     Login,
     Edit,
     Delete,
+    /// Start select mode with this card ticked.
+    Select,
     Pin,
     Copy(CopyWhat),
     /// Fold the card's details out or in.
@@ -2131,6 +2367,9 @@ fn account_card(
                         if ui.button("Edit…").clicked() {
                             action = CardAction::Edit;
                         }
+                        if ui.button("Select").on_hover_text("Tick several accounts to change or delete them together (or Ctrl+click a card)").clicked() {
+                            action = CardAction::Select;
+                        }
                         ui.separator();
                         if ui.button("Copy username").clicked() {
                             action = CardAction::Copy(CopyWhat::Username);
@@ -2142,7 +2381,7 @@ fn account_card(
                             action = CardAction::Copy(CopyWhat::RiotId);
                         }
                         ui.separator();
-                        if ui.button(RichText::new("Delete…").color(DANGER)).clicked() {
+                        if ui.button(RichText::new("Delete").color(DANGER)).on_hover_text("Can be undone for a few seconds").clicked() {
                             action = CardAction::Delete;
                         }
                     });
@@ -3271,35 +3510,6 @@ impl App {
         }
     }
 
-    fn delete_window(&mut self, ctx: &egui::Context) {
-        let Some(id) = self.confirm_delete.clone() else { return };
-        let name = self.vault.get(&id).map(|a| a.display_name().to_string()).unwrap_or_default();
-        let mut decision = None;
-        dialog(ctx, "Delete account", Vec2::new(320.0, 0.0)).show(ctx, |ui| {
-                if window_header(ui, "Delete account") {
-                    decision = Some(false);
-                }
-                ui.label(RichText::new(format!("Delete \"{name}\" and its saved password?")).color(TEXT));
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(DANGER).min_size(Vec2::new(90.0, 30.0))).clicked() {
-                        decision = Some(true);
-                    }
-                    if ui.add(secondary_button("Cancel")).clicked() {
-                        decision = Some(false);
-                    }
-                });
-            });
-        match decision {
-            Some(true) => {
-                self.delete(&id);
-                self.confirm_delete = None;
-            }
-            Some(false) => self.confirm_delete = None,
-            None => {}
-        }
-    }
-
     /// The vault on GitHub uses another master password (changed elsewhere,
     /// or a different vault was already in the repo).
     fn reunlock_window(&mut self, ctx: &egui::Context) {
@@ -3638,6 +3848,8 @@ enum Glyph {
     Chevron(bool),
     /// Arrow pointing left.
     Back,
+    /// A tick mark.
+    Check,
 }
 
 /// Paints `g` centred on `c`; `r` is roughly half the icon's size.
@@ -3669,6 +3881,9 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, g: Glyph, col: Color32)
             let s = if up { -1.0 } else { 1.0 };
             let pts = vec![c + vec2(-0.6 * r, -0.3 * r * s), c + vec2(0.0, 0.3 * r * s), c + vec2(0.6 * r, -0.3 * r * s)];
             p.add(Shape::line(pts, st));
+        }
+        Glyph::Check => {
+            p.add(Shape::line(vec![c + vec2(-0.75 * r, 0.05 * r), c + vec2(-0.2 * r, 0.6 * r), c + vec2(0.8 * r, -0.55 * r)], Stroke::new(2.0, col)));
         }
         Glyph::Back => {
             p.line_segment([c + vec2(-0.8 * r, 0.0), c + vec2(0.8 * r, 0.0)], st);
@@ -4235,4 +4450,12 @@ fn write_app_icon() {
         .collect();
     IcoEncoder::new(std::fs::File::create("assets/icon.ico").unwrap()).encode_images(&frames).unwrap();
     render(256).save("assets/icon.png").unwrap();
+}
+
+/// A Ctrl+click this frame. The click's own modifiers count too, for when
+/// Ctrl and the click reach the window together.
+fn ctrl_clicked(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| {
+        matches!(e, egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, modifiers, .. } if modifiers.command)
+    }) || (i.modifiers.command && i.pointer.primary_clicked())
 }
