@@ -1642,7 +1642,25 @@ fn brand(ui: &mut egui::Ui) {
     ui.add(egui::Image::new((tex.id(), size)));
 
     ui.add_space(5.0);
-    let text = ui.add(egui::Label::new(RichText::new("Warded").font(FontId::proportional(19.0)).color(TEXT).strong()).selectable(false));
+    // Letters fade from pale lavender into the accent, like the ward's glow.
+    const FROM: [f32; 3] = [240.0, 238.0, 255.0];
+    const TO: [f32; 3] = [118.0, 108.0, 250.0];
+    let to = TO;
+    let word = "Warded";
+    let n = word.chars().count().max(2) as f32 - 1.0;
+    let mut job = egui::text::LayoutJob::default();
+    for (i, ch) in word.chars().enumerate() {
+        let t = i as f32 / n;
+        let c = |k: usize| (FROM[k] + (to[k] - FROM[k]) * t).round() as u8;
+        let format = egui::TextFormat {
+            font_id: FontId::proportional(19.0),
+            color: Color32::from_rgb(c(0), c(1), c(2)),
+            extra_letter_spacing: 0.8,
+            ..Default::default()
+        };
+        job.append(&ch.to_string(), 0.0, format);
+    }
+    let text = ui.add(egui::Label::new(job).selectable(false));
     let (left, right, y) = (text.rect.left(), text.rect.right() + 18.0, text.rect.bottom() + 1.0);
     let mut m = Mesh::default();
     for (x, c) in [(left, ACCENT), (right, Color32::TRANSPARENT)] {
