@@ -53,6 +53,8 @@ const TOKEN_HELP: &str = "1. Create a private repo on GitHub (e.g. lol-vault).\n
 enum Status {
     Idle,
     Busy(String),
+    /// Waiting for the user (e.g. a 2FA code); other logins can start meanwhile.
+    Waiting(String),
     Ok(String),
     Err(String),
 }
@@ -700,12 +702,18 @@ impl App {
         let my_gen = login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
+            // A newer login took over (e.g. while this one waited for a 2FA code): its status wins.
             let set = |s: Status| {
-                *status.lock().unwrap() = s;
-                ctx.request_repaint();
+                if login_gen.load(Ordering::SeqCst) == my_gen {
+                    *status.lock().unwrap() = s;
+                    ctx.request_repaint();
+                }
             };
             let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                riot::login(req, |msg| set(Status::Busy(msg.to_string())))
+                riot::login(req, |p| match p {
+                    riot::Progress::Step(s) => set(Status::Busy(s.to_string())),
+                    riot::Progress::User(s) => set(Status::Waiting(s.to_string())),
+                })
             }))
             .unwrap_or_else(|p| {
                 let msg = p
@@ -748,14 +756,16 @@ impl App {
         let Some(key) = store::riot_api_key() else {
             return self.set_status(Status::Err("Add a Riot API key in Settings to refresh ranks".into()));
         };
-        let jobs: Vec<(String, String, String, String, Option<vault::MmrEstimate>)> = self
+        type Job = (String, String, String, String, Option<vault::MmrEstimate>, Vec<vault::FormGame>);
+        let jobs: Vec<Job> = self
             .vault
             .live()
             .filter(|a| !a.riot_id.trim().is_empty())
             .map(|a| {
                 let puuid = a.stats.as_ref().map(|s| s.puuid.clone()).unwrap_or_default();
                 let mmr = a.stats.as_ref().and_then(|s| s.mmr.clone());
-                (a.id.clone(), a.region.clone(), a.riot_id.clone(), puuid, mmr)
+                let form = a.stats.as_ref().map(|s| s.form.clone()).unwrap_or_default();
+                (a.id.clone(), a.region.clone(), a.riot_id.clone(), puuid, mmr, form)
             })
             .collect();
         if jobs.is_empty() {
@@ -775,11 +785,24 @@ impl App {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let api = rank::Api::new(&key);
-            for (id, region, riot_id, puuid, mut mmr) in jobs {
+            for (id, region, riot_id, puuid, mut mmr, mut form) in jobs {
                 let mut res = api.stats(&region, &riot_id, &puuid, store::now());
                 if res.is_err() && !puuid.is_empty() {
                     // Cached id may be stale (region changed): look it up again.
                     res = api.stats(&region, &riot_id, "", store::now());
+                }
+                // Recent form, fetched before the MMR so both share the last game.
+                // On error the old dots stay.
+                let mut form_err = None;
+                if let Ok(s) = &mut res {
+                    if s.puuid != puuid {
+                        form.clear();
+                    }
+                    match api.form(&region, &s.puuid, &form) {
+                        Ok(f) => form = f,
+                        Err(e) => form_err = Some(format!("{riot_id} (recent games): {e:#}")),
+                    }
+                    s.form = form;
                 }
                 // Estimated MMR from the last ranked game. On error the old one stays.
                 let mut mmr_err = None;
@@ -795,8 +818,8 @@ impl App {
                 }
                 let stats = res.map_err(|e| format!("{riot_id}: {e:#}"));
                 let fatal = matches!(&stats, Err(e) if e.contains("API key") || e.contains("rate limit"))
-                    || mmr_err.as_ref().is_some_and(|e| e.contains("API key") || e.contains("rate limit"));
-                if let Some(e) = mmr_err {
+                    || [&mmr_err, &form_err].iter().any(|e| e.as_ref().is_some_and(|e| e.contains("API key") || e.contains("rate limit")));
+                for e in [form_err, mmr_err].into_iter().flatten() {
                     ranks.lock().unwrap().results.push(RankResult { id: id.clone(), riot_id: None, stats: Err(e) });
                 }
                 ranks.lock().unwrap().results.push(RankResult { id, riot_id: None, stats });
@@ -829,6 +852,19 @@ impl App {
                     if stats.mmr.is_none() {
                         stats.mmr = old.and_then(|o| o.mmr.clone());
                     }
+                    // Only the League client knows the decay bank: keep it through API refreshes.
+                    if stats.decay.is_none() {
+                        stats.decay = old.and_then(|o| o.decay.clone());
+                    }
+                    if stats.form.is_empty() {
+                        stats.form = old.map(|o| o.form.clone()).unwrap_or_default();
+                    }
+                    stats.lp_history = old.map(|o| o.lp_history.clone()).unwrap_or_default();
+                    // Accounts from before the history existed start with their last known rank.
+                    if let Some(o) = old.filter(|o| o.lp_history.is_empty()) {
+                        rank::record_lp(&mut stats.lp_history, o.solo.as_ref(), o.checked_at);
+                    }
+                    rank::record_lp(&mut stats.lp_history, stats.solo.as_ref(), stats.checked_at);
                     if let Some(rid) = r.riot_id.filter(|rid| *rid != acc.riot_id) {
                         acc.label = rid.clone();
                         acc.riot_id = rid;
@@ -934,6 +970,10 @@ impl App {
 
     fn delete(&mut self, id: &str) {
         self.vault.delete(id, store::now());
+        if let Some(i) = self.settings.expanded.iter().position(|e| e == id) {
+            self.settings.expanded.remove(i);
+            self.save_settings();
+        }
         self.persist();
     }
 
@@ -1270,11 +1310,11 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     let (color, text) = match &status {
                         Status::Idle => (MUTED, "Ready".to_string()),
-                        Status::Busy(s) => (TEXT, s.clone()),
+                        Status::Busy(s) | Status::Waiting(s) => (TEXT, s.clone()),
                         Status::Ok(s) => (TEAL, s.clone()),
                         Status::Err(s) => (DANGER, s.clone()),
                     };
-                    if busy {
+                    if busy || matches!(status, Status::Waiting(_)) {
                         ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
                     }
                     ui.label(RichText::new(text).color(color).size(12.0));
@@ -1315,12 +1355,34 @@ impl eframe::App for App {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(BG).inner_margin(Margin::same(20)))
             .show(ui, |ui| {
-                let search = ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search accounts…")
-                        .desired_width(f32::INFINITY)
-                        .margin(Margin::symmetric(12, 8)),
-                );
+                let mut sort = self.settings.sort;
+                let search = ui
+                    .horizontal(|ui| {
+                        let search = ui.add(
+                            egui::TextEdit::singleline(&mut self.search)
+                                .hint_text("Search accounts…")
+                                .desired_width((ui.available_width() - 160.0).max(120.0))
+                                .margin(Margin::symmetric(12, 8)),
+                        );
+                        ui.add_space(4.0);
+                        ui.spacing_mut().interact_size.y = search.rect.height();
+                        egui::ComboBox::from_id_salt("sort")
+                            .selected_text(RichText::new(format!("Sort: {}", sort.label())).color(TEXT))
+                            .width(150.0)
+                            .show_ui(ui, |ui| {
+                                for by in store::SortBy::ALL {
+                                    ui.selectable_value(&mut sort, by, by.label());
+                                }
+                            })
+                            .response
+                            .on_hover_text("Pinned accounts stay on top, sorted the same way");
+                        search
+                    })
+                    .inner;
+                if sort != self.settings.sort {
+                    self.settings.sort = sort;
+                    self.save_settings();
+                }
                 if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
                     search.request_focus();
                 }
@@ -1341,8 +1403,8 @@ impl eframe::App for App {
 
                 let q = self.search.trim().to_lowercase();
                 let mut accounts: Vec<&VaultAccount> = self.vault.live().filter(|a| matches_search(a, &q)).collect();
-                // Pinned first, then most recently used.
-                accounts.sort_by_key(|a| (std::cmp::Reverse(a.pinned), std::cmp::Reverse(a.last_used.unwrap_or(0))));
+                // The pinned group is split off below, keeping this order.
+                sort_accounts(&mut accounts, self.settings.sort);
 
                 if accounts.is_empty() {
                     ui.add_space(40.0);
@@ -1365,7 +1427,8 @@ impl eframe::App for App {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 for acc in list {
-                                    let a = account_card(ui, acc, busy, self.settings.launch_league, self.settings.show_mmr, &self.settings.links, &mut self.icons);
+                                    let expanded = self.settings.expanded.contains(&acc.id);
+                                    let a = account_card(ui, acc, busy, self.settings.launch_league, self.settings.show_mmr, &self.settings.links, expanded, &mut self.icons);
                                     if !matches!(a, CardAction::None) {
                                         card_action = Some((acc.id.clone(), a));
                                     }
@@ -1393,6 +1456,16 @@ impl eframe::App for App {
             Some((id, CardAction::Delete)) => self.confirm_delete = Some(id),
             Some((id, CardAction::Pin)) => self.toggle_pin(&id),
             Some((id, CardAction::Copy(what))) => self.copy(&id, what),
+            Some((id, CardAction::Toggle)) => {
+                let open = &mut self.settings.expanded;
+                match open.iter().position(|e| *e == id) {
+                    Some(i) => {
+                        open.remove(i);
+                    }
+                    None => open.push(id),
+                }
+                self.save_settings();
+            }
             Some((_, CardAction::None)) | None => {}
         }
 
@@ -1412,6 +1485,8 @@ enum CardAction {
     Delete,
     Pin,
     Copy(CopyWhat),
+    /// Fold the card's details out or in.
+    Toggle,
 }
 
 #[derive(Clone, Copy)]
@@ -1419,6 +1494,28 @@ enum CopyWhat {
     Username,
     Password,
     RiotId,
+}
+
+/// Best first for rank and MMR (accounts without one last), A–Z for names;
+/// ties go to the most recently played.
+fn sort_accounts(accounts: &mut [&VaultAccount], by: store::SortBy) {
+    use std::cmp::Reverse;
+    use store::SortBy;
+    let recent = |a: &VaultAccount| Reverse(a.last_used.unwrap_or(0));
+    fn stats(a: &VaultAccount) -> Option<&RankStats> { a.stats.as_ref() }
+    match by {
+        SortBy::LastUsed => accounts.sort_by_key(|a| recent(a)),
+        SortBy::Rank => accounts.sort_by_key(|a| {
+            let solo = stats(a).and_then(|s| s.solo.as_ref()).map(rank::score);
+            let flex = stats(a).and_then(|s| s.flex.as_ref()).map(rank::score);
+            (Reverse(solo), Reverse(flex), recent(a))
+        }),
+        SortBy::Mmr => accounts.sort_by_key(|a| (Reverse(stats(a).and_then(mmr_of).map(|m| m.score)), recent(a))),
+        SortBy::Name => accounts.sort_by_cached_key(|a| {
+            let name = rank::split_riot_id(&a.riot_id).map_or(a.display_name(), |(n, _)| n);
+            (name.to_lowercase(), recent(a))
+        }),
+    }
 }
 
 fn matches_search(a: &VaultAccount, q: &str) -> bool {
@@ -1532,12 +1629,97 @@ fn mmr_tooltip(s: &RankStats, m: &vault::MmrEstimate) -> String {
     t
 }
 
-fn rank_tooltip(s: &RankStats) -> String {
-    let queue = |name: &str, r: &Option<vault::Rank>| match r {
-        Some(r) => format!("{name}: {} — {}", rank::describe(r), win_loss(r)),
-        None => format!("{name}: unranked"),
+/// "about 12 days banked", "can't decay below Diamond", … (Solo/Duo only).
+fn decay_text(s: &RankStats) -> Option<String> {
+    let solo = s.solo.as_ref()?;
+    Some(match rank::decay_days_left(s, store::now()) {
+        Some(0) => "decaying now".to_string(),
+        Some(left) => format!("about {left} days banked"),
+        None if rank::decay_rules(&solo.tier).is_none() => "can't decay below Diamond".to_string(),
+        None => "unknown until the next login with League".to_string(),
+    })
+}
+
+/// "+12 LP", "−8 LP", "±0 LP"
+fn lp_delta(d: i32) -> String {
+    if d > 0 {
+        format!("+{d} LP")
+    } else if d < 0 {
+        format!("−{} LP", -d)
+    } else {
+        "±0 LP".into()
+    }
+}
+
+/// Step chart of the rank over time (it only changes after games), with tier borders.
+fn lp_chart(ui: &mut egui::Ui, h: &[vault::LpPoint], now: u64, width: f32) {
+    use egui::{Align2, FontId, Shape, pos2};
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 110.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, CornerRadius::same(6), BG);
+    let plot = rect.shrink2(Vec2::new(8.0, 16.0));
+    let lo = h.iter().map(|p| p.score).min().unwrap_or(0);
+    let hi = h.iter().map(|p| p.score).max().unwrap_or(0);
+    let (lo, hi) = if hi - lo < 50 { (lo - 25, hi + 25) } else { (lo, hi) };
+    let (t0, t1) = (h[0].at, now.max(h[h.len() - 1].at + 1));
+    let x = |t: u64| plot.left() + plot.width() * (t - t0) as f32 / (t1 - t0) as f32;
+    let y = |s: i32| plot.bottom() - plot.height() * (s - lo) as f32 / (hi - lo) as f32;
+    let painter = ui.painter();
+    // Tier borders (every 400) inside the range, labeled with the tier that starts there.
+    let mut b = (lo / 400 + 1) * 400;
+    while b < hi {
+        painter.hline(plot.x_range(), y(b), Stroke::new(1.0, MUTED.gamma_multiply(0.3)));
+        let tier = rank::tier_name(&rank::rank_of_score(b).tier);
+        painter.text(pos2(plot.right(), y(b) - 1.0), Align2::RIGHT_BOTTOM, tier, FontId::proportional(10.0), MUTED);
+        b += 400;
+    }
+    let mut pts = Vec::with_capacity(h.len() * 2 + 1);
+    for (i, p) in h.iter().enumerate() {
+        if i > 0 {
+            pts.push(pos2(x(p.at), y(h[i - 1].score)));
+        }
+        pts.push(pos2(x(p.at), y(p.score)));
+    }
+    let last = h[h.len() - 1].score;
+    pts.push(pos2(plot.right(), y(last)));
+    let color = color_of_tier(&rank::rank_of_score(last).tier);
+    painter.add(Shape::line(pts, Stroke::new(1.5, color)));
+    let label = |s: i32| rank::describe(&rank::rank_of_score(s));
+    painter.text(rect.left_top() + Vec2::new(6.0, 2.0), Align2::LEFT_TOP, label(hi.min(h.iter().map(|p| p.score).max().unwrap_or(hi))), FontId::proportional(10.0), MUTED);
+    painter.text(rect.left_bottom() + Vec2::new(6.0, -2.0), Align2::LEFT_BOTTOM, label(lo.max(h.iter().map(|p| p.score).min().unwrap_or(lo))), FontId::proportional(10.0), MUTED);
+}
+
+/// One dot per recent Solo/Duo game, oldest left: green win, red loss, gray remake.
+fn form_dots(ui: &mut egui::Ui, form: &[vault::FormGame]) -> egui::Response {
+    let (r, gap) = (3.0, 3.0);
+    let size = Vec2::new(form.len() as f32 * (2.0 * r + gap) - gap, 12.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    for (i, g) in form.iter().rev().enumerate() {
+        let color = match (g.remake, g.win) {
+            (true, _) => MUTED,
+            (_, true) => Color32::from_rgb(110, 200, 130),
+            _ => Color32::from_rgb(230, 110, 110),
+        };
+        let center = egui::pos2(rect.left() + r + i as f32 * (2.0 * r + gap), rect.center().y);
+        ui.painter().circle_filled(center, r, color);
+    }
+    resp
+}
+
+/// The card shows the decay warning from this many days left.
+const DECAY_WARN_DAYS: u32 = 7;
+
+fn decay_tooltip(s: &RankStats, left: u32) -> String {
+    let (per_game, cap) = s.solo.as_ref().and_then(|r| rank::decay_rules(&r.tier)).unwrap_or((0, 0));
+    let read = s.decay.as_ref().map(|d| ago(d.read_at)).unwrap_or_default();
+    let head = if left == 0 {
+        "Solo/Duo LP is decaying: play a ranked Solo/Duo game to stop it.".to_string()
+    } else {
+        format!("About {left} day{} left before Solo/Duo LP starts to decay.", if left == 1 { "" } else { "s" })
     };
-    format!("{}\n{}\nUpdated {}", queue("Solo/Duo", &s.solo), queue("Flex", &s.flex), ago(s.checked_at))
+    format!(
+        "{head}\nEach Solo/Duo game banks {per_game} day{} (at most {cap}).\nRead from the League client {read}; a newer game seen with the Riot API counts too.",
+        if per_game == 1 { "" } else { "s" }
+    )
 }
 
 fn tier_color(s: &RankStats) -> Color32 {
@@ -1567,6 +1749,7 @@ fn account_card(
     launch_league: bool,
     show_mmr: bool,
     links: &links::LinkSettings,
+    expanded: bool,
     icons: &mut icons::Icons,
 ) -> CardAction {
     let mut action = CardAction::None;
@@ -1574,7 +1757,7 @@ fn account_card(
     let hovered = ui.ctx().data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
 
     let resp = egui::Frame::new()
-        .fill(if hovered { CARD_HOVER } else { Color32::TRANSPARENT })
+        .fill(if hovered { CARD_HOVER } else if expanded { CARD } else { Color32::TRANSPARENT })
         .corner_radius(CornerRadius::same(8))
         .inner_margin(Margin::symmetric(10, 8))
         .show(ui, |ui| {
@@ -1614,7 +1797,7 @@ fn account_card(
                     .map(|(n, t)| links.enabled().filter_map(|s| Some((s, s.profile_url(&acc.region, n, t)?))).collect())
                     .unwrap_or_default();
                 let links_w = if sites.is_empty() { 0.0 } else { 6.0 + 32.0 * sites.len() as f32 };
-                let text_w = (ui.available_width() - 34.0 - 88.0 - links_w - 8.0).max(90.0);
+                let text_w = (ui.available_width() - 34.0 - 34.0 - 88.0 - links_w - 8.0).max(90.0);
 
                 ui.vertical(|ui| {
                     ui.set_max_width(text_w);
@@ -1653,24 +1836,33 @@ fn account_card(
                             if let Some(tex) = icons.get(&ctx, icons::crest(tier)).cloned() {
                                 ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(16.0)));
                             }
-                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).strong())
-                                .on_hover_text(rank_tooltip(s));
+                            ui.label(RichText::new(rank_title(s)).color(tier_color(s)).size(12.0).strong());
+                            if let Some(left) = rank::decay_days_left(s, store::now()).filter(|d| *d <= DECAY_WARN_DAYS) {
+                                let (text, color) = match left {
+                                    0 => ("Decaying".to_string(), Color32::from_rgb(230, 110, 110)),
+                                    1..=3 => (format!("Decay in {left}d"), Color32::from_rgb(230, 110, 110)),
+                                    _ => (format!("Decay in {left}d"), Color32::from_rgb(230, 175, 80)),
+                                };
+                                ui.label(RichText::new(text).color(color).size(12.0).strong());
+                            }
+                            if !s.form.is_empty() {
+                                form_dots(ui, &s.form);
+                            }
                             let details = rank_details(s);
                             let mmr = mmr_of(s).filter(|_| show_mmr);
                             if !details.is_empty() {
                                 ui.add_space(2.0);
                                 let label = egui::Label::new(RichText::new(details).color(MUTED).size(12.0));
-                                ui.add(if mmr.is_some() { label } else { label.truncate() }).on_hover_text(rank_tooltip(s));
+                                ui.add(if mmr.is_some() { label } else { label.truncate() });
                             }
                             if let Some(m) = mmr {
                                 ui.label(RichText::new("·").color(MUTED).size(12.0));
                                 if let Some(up) = mmr_trend(s, m) {
-                                    trend_arrow(ui, up).on_hover_text(mmr_tooltip(s, m));
+                                    trend_arrow(ui, up);
                                 }
                                 let (title, color) = mmr_title(m);
-                                ui.label(RichText::new("MMR ≈").color(MUTED).size(12.0)).on_hover_text(mmr_tooltip(s, m));
-                                ui.add(egui::Label::new(RichText::new(title).color(color).size(12.0).strong()).truncate())
-                                    .on_hover_text(mmr_tooltip(s, m));
+                                ui.label(RichText::new("MMR ≈").color(MUTED).size(12.0));
+                                ui.add(egui::Label::new(RichText::new(title).color(color).size(12.0).strong()).truncate());
                             }
                         }
                     });
@@ -1688,6 +1880,10 @@ fn account_card(
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
+                    let tip = if expanded { "Hide details" } else { "Show details: LP chart, recent games, Solo and Flex" };
+                    if glyph_button(ui, Glyph::Chevron(expanded), tip).clicked() {
+                        action = CardAction::Toggle;
+                    }
                     let (menu, _) = egui::containers::menu::MenuButton::from_button(glyph_button_base()).ui(ui, |ui| {
                         ui.set_min_width(160.0);
                         if ui.button("Edit…").clicked() {
@@ -1732,6 +1928,9 @@ fn account_card(
                     }
                 });
             });
+            if expanded {
+                account_details(ui, acc, show_mmr, icons);
+            }
         })
         .response;
 
@@ -1739,6 +1938,197 @@ fn account_card(
     let now_hovered = ui.rect_contains_pointer(resp.rect);
     ui.ctx().data_mut(|d| d.insert_temp(id, now_hovered));
     action
+}
+
+/// The folded-out part of a card: Solo and Flex, the LP chart, recent games, note.
+fn account_details(ui: &mut egui::Ui, acc: &VaultAccount, show_mmr: bool, icons: &mut icons::Icons) {
+    let now = store::now();
+    ui.add_space(8.0);
+    let y = ui.cursor().top();
+    ui.painter().hline(ui.max_rect().x_range(), y, Stroke::new(1.0, BORDER));
+    ui.add_space(10.0);
+    match &acc.stats {
+        None => {
+            ui.label(
+                RichText::new("No rank data yet: log in with \"Start League after login\" on, or refresh with a Riot API key.")
+                    .color(MUTED)
+                    .size(12.0),
+            );
+        }
+        Some(s) => {
+            if ui.available_width() >= 560.0 {
+                ui.horizontal_top(|ui| {
+                    ui.vertical(|ui| {
+                        ui.set_width(220.0);
+                        ranked_column(ui, s, show_mmr, icons);
+                    });
+                    ui.add_space(16.0);
+                    ui.vertical(|ui| lp_column(ui, s, now));
+                });
+            } else {
+                ranked_column(ui, s, show_mmr, icons);
+                ui.add_space(10.0);
+                lp_column(ui, s, now);
+            }
+            ui.add_space(12.0);
+            games_list(ui, &acc.id, &s.form, icons);
+        }
+    }
+    ui.add_space(10.0);
+    let mut info = format!("Login: {}", acc.username);
+    if let Some(t) = acc.last_used {
+        info.push_str(&format!("  ·  last played {}", ago(t)));
+    }
+    ui.label(RichText::new(info).color(MUTED).size(11.5));
+    if !acc.note.is_empty() {
+        ui.add(egui::Label::new(RichText::new(format!("Note: {}", acc.note)).color(TEXT).size(12.0)).wrap());
+    }
+}
+
+fn detail_heading(ui: &mut egui::Ui, text: &str) {
+    ui.label(RichText::new(text).color(MUTED).size(11.0).strong());
+}
+
+/// Solo/Duo and Flex with crest, rank, wins/losses; then decay and the MMR estimate.
+fn ranked_column(ui: &mut egui::Ui, s: &RankStats, show_mmr: bool, icons: &mut icons::Icons) {
+    let ctx = ui.ctx().clone();
+    ui.spacing_mut().item_spacing.y = 3.0;
+    for (name, r) in [("SOLO/DUO", &s.solo), ("FLEX", &s.flex)] {
+        detail_heading(ui, name);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+            let tier = r.as_ref().map(|r| r.tier.as_str()).unwrap_or("");
+            match icons.get(&ctx, icons::crest(tier)).cloned() {
+                Some(tex) => {
+                    ui.add(egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).fit_to_exact_size(Vec2::splat(28.0)));
+                }
+                None => {
+                    ui.allocate_exact_size(Vec2::splat(28.0), egui::Sense::hover());
+                }
+            }
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                match r {
+                    Some(r) => {
+                        ui.label(RichText::new(rank::describe(r)).color(color_of_tier(&r.tier)).size(13.0).strong());
+                        ui.label(RichText::new(win_loss(r)).color(MUTED).size(11.5));
+                    }
+                    None => {
+                        ui.label(RichText::new("Unranked").color(MUTED).size(13.0));
+                    }
+                }
+            });
+        });
+        ui.add_space(4.0);
+    }
+    if let Some(decay) = decay_text(s) {
+        let left = rank::decay_days_left(s, store::now());
+        let color = match left {
+            Some(0..=3) => Color32::from_rgb(230, 110, 110),
+            Some(d) if d <= DECAY_WARN_DAYS => Color32::from_rgb(230, 175, 80),
+            _ => MUTED,
+        };
+        let resp = ui.label(RichText::new(format!("Decay: {decay}")).color(color).size(11.5));
+        if let Some(left) = left {
+            resp.on_hover_text(decay_tooltip(s, left));
+        }
+    }
+    if let Some(m) = mmr_of(s).filter(|_| show_mmr) {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let (title, color) = mmr_title(m);
+            ui.label(RichText::new("MMR ≈").color(MUTED).size(11.5));
+            ui.label(RichText::new(title).color(color).size(11.5).strong());
+            if let Some(up) = mmr_trend(s, m) {
+                trend_arrow(ui, up);
+            }
+        })
+        .response
+        .on_hover_text(mmr_tooltip(s, m));
+        let result = if m.win { "won" } else { "lost" };
+        ui.label(RichText::new(format!("from the last game ({result}, {}), {} ranked players", ago(m.played_at), m.players)).color(MUTED).size(11.0));
+    }
+    ui.label(RichText::new(format!("Updated {}", ago(s.checked_at))).color(MUTED.gamma_multiply(0.8)).size(11.0));
+}
+
+/// Solo/Duo LP chart with the change today, in 7 and in 30 days.
+fn lp_column(ui: &mut egui::Ui, s: &RankStats, now: u64) {
+    let h = &s.lp_history;
+    detail_heading(ui, "SOLO/DUO LP");
+    let note = |ui: &mut egui::Ui, t: &str| {
+        ui.add(egui::Label::new(RichText::new(t).color(MUTED).size(11.5)).wrap());
+    };
+    if s.solo.is_none() {
+        note(ui, "Not ranked in Solo/Duo.");
+        return;
+    }
+    if h.len() < 2 {
+        note(ui, "The chart starts with the next rank change: each login with League and each Riot API refresh saves the rank when it changed.");
+        return;
+    }
+    lp_chart(ui, h, now, ui.available_width().clamp(200.0, 480.0));
+    let changes: Vec<String> = [(1, "Today"), (7, "7 days"), (30, "30 days")]
+        .iter()
+        .filter_map(|&(days, name)| rank::lp_change(h, now.saturating_sub(days * 86_400)).map(|d| format!("{name} {}", lp_delta(d))))
+        .collect();
+    let mut line = format!("Since {}", ago(h[0].at));
+    if !changes.is_empty() {
+        line.push_str(&format!("  ·  {}", changes.join("  ·  ")));
+    }
+    ui.label(RichText::new(line).color(MUTED).size(11.5));
+}
+
+/// One row per recent Solo/Duo game: champion, result, K/D/A, CS, length, when.
+fn games_list(ui: &mut egui::Ui, id: &str, form: &[vault::FormGame], icons: &mut icons::Icons) {
+    let ctx = ui.ctx().clone();
+    detail_heading(ui, "RECENT SOLO/DUO GAMES");
+    if form.is_empty() {
+        ui.label(
+            RichText::new("None seen yet: they come from the League client at login and from Riot API refreshes.").color(MUTED).size(11.5),
+        );
+        return;
+    }
+    let (green, red) = (Color32::from_rgb(110, 200, 130), Color32::from_rgb(230, 110, 110));
+    egui::Grid::new(("games", id)).num_columns(6).spacing([18.0, 4.0]).show(ui, |ui| {
+        for g in form {
+            let (result, color) = match (g.remake, g.win) {
+                (true, _) => ("Remake", MUTED),
+                (_, true) => ("Win", green),
+                _ => ("Loss", red),
+            };
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), egui::Sense::hover());
+                // A colored edge marks the result, like the form dots.
+                ui.painter().rect_filled(rect.expand(1.5), CornerRadius::same(6), color.gamma_multiply(0.7));
+                match (g.champion > 0).then(|| icons.get(&ctx, icons::Icon::Champion(g.champion)).cloned()).flatten() {
+                    Some(tex) => {
+                        egui::Image::from_texture(egui::load::SizedTexture::from_handle(&tex)).corner_radius(5).paint_at(ui, rect);
+                    }
+                    None => {
+                        ui.painter().rect_filled(rect, CornerRadius::same(5), BORDER);
+                    }
+                }
+                ui.add_sized([46.0, 18.0], egui::Label::new(RichText::new(result).color(color).size(12.0).strong()));
+            });
+            if g.champion == 0 {
+                // Saved before details were kept: filled in by the next refresh.
+                for _ in 0..3 {
+                    ui.label(RichText::new("—").color(MUTED).size(12.0));
+                }
+            } else {
+                let mins = (g.duration as f32 / 60.0).max(1.0);
+                let ratio = if g.deaths == 0 { "Perfect".to_string() } else { format!("{:.1}", (g.kills + g.assists) as f32 / g.deaths as f32) };
+                ui.label(RichText::new(format!("{} / {} / {}", g.kills, g.deaths, g.assists)).color(TEXT).size(12.0).strong());
+                ui.label(RichText::new(format!("{ratio} KDA")).color(MUTED).size(12.0));
+                ui.label(RichText::new(format!("{} CS ({:.1}/m)", g.cs, g.cs as f32 / mins)).color(MUTED).size(12.0));
+            }
+            let length = if g.duration > 0 { format!("{}:{:02}", g.duration / 60, g.duration % 60) } else { String::new() };
+            ui.label(RichText::new(length).color(MUTED).size(12.0));
+            ui.label(RichText::new(ago(g.played_at)).color(MUTED).size(12.0));
+            ui.end_row();
+        }
+    });
 }
 
 impl App {
@@ -2440,6 +2830,8 @@ enum Glyph {
     Eye,
     EyeOff,
     Star(bool),
+    /// Points down (fold out) or up (fold in).
+    Chevron(bool),
 }
 
 /// Paints `g` centred on `c`; `r` is roughly half the icon's size.
@@ -2466,6 +2858,11 @@ fn paint_glyph(p: &egui::Painter, c: egui::Pos2, r: f32, g: Glyph, col: Color32)
         Glyph::Close => {
             p.line_segment([c - vec2(r, r), c + vec2(r, r)], st);
             p.line_segment([c + vec2(-r, r), c + vec2(r, -r)], st);
+        }
+        Glyph::Chevron(up) => {
+            let s = if up { -1.0 } else { 1.0 };
+            let pts = vec![c + vec2(-0.6 * r, -0.3 * r * s), c + vec2(0.0, 0.3 * r * s), c + vec2(0.6 * r, -0.3 * r * s)];
+            p.add(Shape::line(pts, st));
         }
         Glyph::Dots => {
             for dx in [-0.75, 0.0, 0.75] {
@@ -2767,6 +3164,31 @@ mod tests {
         assert_eq!(win_loss(&r), "10W 8L · 56% WR");
         assert_eq!(a.display_name(), "Kalle#EUW");
     }
+
+    #[test]
+    fn sort_orders_accounts() {
+        let ranked = |id: &str, tier: &str, used: u64| VaultAccount {
+            id: id.into(),
+            riot_id: format!("{id}#EUW"),
+            last_used: Some(used),
+            stats: Some(RankStats {
+                solo: Some(vault::Rank { tier: tier.into(), division: "I".into(), ..Default::default() }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let a = ranked("bob", "GOLD", 3);
+        let b = ranked("Alice", "DIAMOND", 1);
+        let c = VaultAccount { id: "carl".into(), riot_id: "carl#EUW".into(), last_used: Some(2), ..Default::default() };
+        let ids = |by| {
+            let mut v = vec![&a, &b, &c];
+            sort_accounts(&mut v, by);
+            v.iter().map(|x| x.id.clone()).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(store::SortBy::LastUsed), ["bob", "carl", "Alice"]);
+        assert_eq!(ids(store::SortBy::Rank), ["Alice", "bob", "carl"]);
+        assert_eq!(ids(store::SortBy::Name), ["Alice", "bob", "carl"]);
+    }
 }
 
 /// Writes a demo vault (password "demo-password") with fake accounts to
@@ -2801,7 +3223,7 @@ fn write_demo_vault() {
             last_used: Some(now - ago_s),
             updated_at: now,
             pinned,
-            stats: Some(RankStats { profile_icon: icon, level, solo, checked_at: now, mmr: demo_mmr(i, now), ..Default::default() }),
+            stats: Some(demo_extras(i, now, RankStats { profile_icon: icon, level, solo, checked_at: now, mmr: demo_mmr(i, now), ..Default::default() })),
             ..Default::default()
         });
     }
@@ -2809,6 +3231,50 @@ fn write_demo_vault() {
     vault::write_file(&store::vault_file(&dir), &vault::encrypt(&c, &key).unwrap()).unwrap();
     // Goes to the separate demo credential namespace (LOLVAULT_DATA_DIR is set).
     store::remember_key(&key).unwrap();
+}
+
+/// Demo recent games, LP history over the last month and, for Diamond+, a decay bank.
+#[cfg(test)]
+fn demo_extras(i: usize, now: u64, mut s: RankStats) -> RankStats {
+    let Some(solo) = s.solo.clone() else { return s };
+    let mut seed = i as u64 * 7919 + 17;
+    let mut rnd = |n: u64| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (seed >> 33) % n
+    };
+    const CHAMPS: [u32; 8] = [157, 103, 222, 412, 64, 21, 99, 238];
+    s.form = (0..5)
+        .map(|g| {
+            let duration = 1200 + rnd(900) as u32;
+            vault::FormGame {
+                match_id: format!("DEMO_{i}_{g}"),
+                played_at: now - (g + 1) * 7200,
+                win: rnd(2) == 0,
+                remake: rnd(15) == 0,
+                champion: CHAMPS[rnd(8) as usize],
+                kills: rnd(12) as u32,
+                deaths: rnd(9) as u32,
+                assists: rnd(14) as u32,
+                cs: duration / 60 * (5 + rnd(4) as u32),
+                duration,
+            }
+        })
+        .collect();
+    // Walk back from the current rank: about 20 LP per game, a few games a day.
+    let mut score = rank::score(&solo);
+    let mut points = vec![vault::LpPoint { at: now, score }];
+    let mut t = now;
+    for _ in 0..40 {
+        t -= 6 * 3600 + rnd(18 * 3600);
+        score = (score - (rnd(45) as i32 - 20)).max(0);
+        points.push(vault::LpPoint { at: t, score });
+    }
+    points.reverse();
+    s.lp_history = points;
+    if rank::decay_rules(&solo.tier).is_some() {
+        s.decay = Some(vault::DecayBank { days: [2, 6, 20][i % 3], read_at: now - 3600 });
+    }
+    s
 }
 
 /// Demo MMR estimates: above, below and about the rank shown.

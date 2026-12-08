@@ -15,8 +15,113 @@ pub struct LoginRequest {
     pub close_game: bool,
 }
 
+/// Progress shown while logging in.
+pub enum Progress<'a> {
+    /// The launcher is busy with this step.
+    Step(&'a str),
+    /// Waiting for the user (2FA code): other accounts can be started meanwhile.
+    User(&'a str),
+}
+
+/// What the Riot Client's login state (`/rso-authenticator/v1/authentication`) says after
+/// Sign in was pressed.
+#[derive(Debug, PartialEq)]
+pub enum AuthState {
+    /// Still checking, or back on an empty form.
+    Pending,
+    Success,
+    /// Riot asks for a 2FA code (`method`, e.g. "email", and the masked address if any).
+    Multifactor { method: String, email: String },
+    /// Riot rejected the login: its error code and, for rate limits, seconds to wait.
+    Failed { code: String, retry_after: Option<u64> },
+}
+
+pub fn auth_state(v: &serde_json::Value) -> AuthState {
+    let error = v["error"].as_str().unwrap_or_default();
+    match v["type"].as_str().unwrap_or_default() {
+        "success" => AuthState::Success,
+        // A wrong code shows as an error while still asking for the code: keep waiting.
+        "multifactor" => AuthState::Multifactor {
+            method: v["multifactor"]["method"].as_str().unwrap_or_default().to_string(),
+            email: v["multifactor"]["email"].as_str().unwrap_or_default().to_string(),
+        },
+        _ if !error.is_empty() => AuthState::Failed { code: error.to_string(), retry_after: v["retryAfter"].as_u64() },
+        _ => AuthState::Pending,
+    }
+}
+
+/// The message shown in the launcher for a rejected login.
+pub fn failure_message(code: &str, retry_after: Option<u64>) -> String {
+    let c = code.to_lowercase();
+    if c == "auth_failure" {
+        "Wrong username or password: Riot rejected the login. Check the account with ✏".into()
+    } else if c.contains("rate_limit") {
+        let wait = match retry_after {
+            Some(s) if s >= 60 => format!(" for about {} min", s.div_ceil(60)),
+            Some(s) if s > 0 => format!(" for {s} s"),
+            _ => " for a few minutes".into(),
+        };
+        format!("Too many login attempts: Riot blocks logins{wait}. Try again later")
+    } else if c.contains("ban") || c.contains("suspend") || c.contains("restrict") {
+        format!("Riot reports this account as banned or restricted ({code})")
+    } else {
+        format!("Riot Client rejected the login ({code})")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn auth_states() {
+        assert_eq!(auth_state(&json!({"type": "auth", "error": ""})), AuthState::Pending);
+        assert_eq!(auth_state(&json!({"type": "success", "error": ""})), AuthState::Success);
+        assert_eq!(
+            auth_state(&json!({"type": "auth", "error": "auth_failure", "retryAfter": null})),
+            AuthState::Failed { code: "auth_failure".into(), retry_after: None }
+        );
+        assert_eq!(
+            auth_state(&json!({"type": "auth", "error": "rate_limited", "retryAfter": 120})),
+            AuthState::Failed { code: "rate_limited".into(), retry_after: Some(120) }
+        );
+        assert_eq!(
+            auth_state(&json!({"type": "multifactor", "error": "multifactor_attempt_failed",
+                "multifactor": {"method": "email", "email": "a***@gmail.com"}})),
+            AuthState::Multifactor { method: "email".into(), email: "a***@gmail.com".into() }
+        );
+    }
+
+    /// Restarts the Riot Client and signs in with made-up credentials: expects Riot to reject them.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn dummy_login_is_rejected() {
+        let req = LoginRequest {
+            username: "dummyuser131".into(),
+            password: "dummypass131".into(),
+            client_path: String::new(),
+            launch_league: false,
+            close_game: false,
+        };
+        let err = login(req, |p| { let (Progress::Step(s) | Progress::User(s)) = p; println!("status: {s}") }).expect_err("dummy login must fail");
+        println!("error: {err:#}");
+        assert!(format!("{err:#}").starts_with("Wrong username or password"));
+    }
+
+    #[test]
+    fn failure_messages() {
+        assert!(failure_message("auth_failure", None).starts_with("Wrong username or password"));
+        assert!(failure_message("rate_limited", Some(150)).contains("about 3 min"));
+        assert!(failure_message("rate_limited", None).contains("a few minutes"));
+        assert!(failure_message("account_banned", None).contains("banned"));
+        assert!(failure_message("something_new", None).contains("(something_new)"));
+    }
+}
+
 #[cfg(not(windows))]
-pub fn login(_req: LoginRequest, _status: impl Fn(&str)) -> Result<()> {
+pub fn login(_req: LoginRequest, _status: impl Fn(Progress)) -> Result<()> {
     anyhow::bail!("Login automation is only supported on Windows")
 }
 
@@ -77,10 +182,10 @@ mod win {
     ];
     const GAME_PROCESS: &str = "League of Legends.exe";
 
-    pub fn login(req: LoginRequest, status: impl Fn(&str)) -> Result<()> {
+    pub fn login(req: LoginRequest, status: impl Fn(super::Progress)) -> Result<()> {
         let mut log = Log::new();
         let step = |log: &mut Log, msg: &str| {
-            status(msg);
+            status(super::Progress::Step(msg));
             log.line(msg.to_string());
         };
 
@@ -122,18 +227,35 @@ mod win {
             }
         };
         log.line(format!("client: {}", exe.display()));
-        let mut cmd = Command::new(&exe);
-        if req.launch_league {
-            cmd.args(["--launch-product=league_of_legends", "--launch-patchline=live"]);
-        }
-        cmd.spawn().with_context(|| format!("could not start {}", exe.display()))?;
+        // A client that crashes or hangs on start gets one more try.
+        let mut attempt = 1;
+        let hwnd = loop {
+            let mut cmd = Command::new(&exe);
+            if req.launch_league {
+                cmd.args(["--launch-product=league_of_legends", "--launch-patchline=live"]);
+            }
+            cmd.spawn().with_context(|| format!("could not start {}", exe.display()))?;
 
-        step(&mut log, "Waiting for login window…");
-        let hwnd = wait_for_window(Duration::from_secs(60), &mut log);
-        log.windows("after wait");
-        let Some(hwnd) = hwnd else {
-            log.line("timed out".into());
-            bail!("Riot Client window did not appear (debug log: {})", Log::path().display());
+            step(&mut log, "Waiting for login window…");
+            let result = wait_for_window(Duration::from_secs(45), &mut log);
+            log.windows("after wait");
+            let reason = match result {
+                Window::Found(h) => break h,
+                Window::Crashed => "closed on start",
+                Window::TimedOut => "did not open its window",
+            };
+            log.line(format!("attempt {attempt}: client {reason}"));
+            if attempt == 2 {
+                bail!("Riot Client {reason}, also after a restart (debug log: {})", Log::path().display());
+            }
+            attempt += 1;
+            step(&mut log, &format!("Riot Client {reason}, restarting it…"));
+            kill(RIOT_PROCESSES);
+            let start = Instant::now();
+            while running(RIOT_PROCESSES) && start.elapsed() < Duration::from_secs(15) {
+                sleep(Duration::from_millis(250));
+            }
+            sleep(Duration::from_millis(800));
         };
         log.line(format!("found: {}", describe(hwnd)));
 
@@ -141,7 +263,10 @@ mod win {
         step(&mut log, "Signing in…");
         let outcome = crate::uia::sign_in(&|| find_riot_window().map(|h| h as _), &req.username, &req.password, Duration::from_secs(25), &mut |s| log.line(s));
         match outcome {
-            crate::uia::Outcome::Submitted => return Ok(()),
+            crate::uia::Outcome::Submitted => {
+                step(&mut log, "Waiting for Riot to accept the login…");
+                return finish(&mut log, &status, req.launch_league);
+            }
             crate::uia::Outcome::NotSubmitted(e) => log.line(format!("uia failed, typing instead: {e:#}")),
         }
 
@@ -158,7 +283,162 @@ mod win {
         focused.with_context(|| format!("debug log: {}", Log::path().display()))?;
         type_credentials(&mut enigo, &req.username, &req.password)?;
         log.line("typed credentials".into());
-        Ok(())
+        step(&mut log, "Waiting for Riot to accept the login…");
+        finish(&mut log, &status, req.launch_league)
+    }
+
+    /// Base URL and auth header of the Riot Client's local API (port and password from its
+    /// lockfile, rewritten on each start).
+    fn client_api() -> Result<(String, String)> {
+        let local = std::env::var_os("LOCALAPPDATA").context("no LOCALAPPDATA")?;
+        let lock = std::fs::read_to_string(PathBuf::from(local).join(r"Riot Games\Riot Client\Config\lockfile"))
+            .context("no Riot Client lockfile")?;
+        let (port, password) = crate::rank::parse_lockfile(&lock).context("unreadable Riot Client lockfile")?;
+        let auth = format!("Basic {}", base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("riot:{password}")));
+        Ok((format!("https://127.0.0.1:{port}"), auth))
+    }
+
+    fn client_get(agent: &ureq::Agent, path: &str) -> Result<(u16, serde_json::Value)> {
+        let (base, auth) = client_api()?;
+        crate::rank::get_json(agent.get(format!("{base}{path}")).header("Authorization", &auth))
+    }
+
+    fn client_post(agent: &ureq::Agent, path: &str) -> Result<u16> {
+        let (base, auth) = client_api()?;
+        let resp = agent
+            .post(format!("{base}{path}"))
+            .header("Authorization", &auth)
+            .send_empty()
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        Ok(resp.status().as_u16())
+    }
+
+    /// Waits for Riot's answer and, once logged in, makes sure League starts: the
+    /// `--launch-product` flag alone leaves the client on the League page without pressing Play.
+    fn finish(log: &mut Log, status: &dyn Fn(super::Progress), launch_league: bool) -> Result<()> {
+        wait_for_result(log, status)?;
+        if !launch_league {
+            return Ok(());
+        }
+        status(super::Progress::Step("Starting League…"));
+        let league = ["LeagueClient.exe", "LeagueClientUx.exe"];
+        let agent = crate::rank::agent(true);
+        // The launch flag only opens the League page, so ask for the start right away.
+        // The client may still be setting up after the login; retry for a while.
+        let start = Instant::now();
+        loop {
+            if running(&league) {
+                log.line("league already running".into());
+                return Ok(());
+            }
+            match client_post(&agent, "/product-launcher/v1/products/league_of_legends/patchlines/live") {
+                Ok(code) if (200..300).contains(&code) => {
+                    log.line(format!("launch league: HTTP {code}"));
+                    return Ok(());
+                }
+                r => log.line(format!("launch league: {:?}", r.map_err(|e| format!("{e:#}")))),
+            }
+            if start.elapsed() > Duration::from_secs(20) {
+                bail!("Logged in, but League didn't start: press Play in the Riot Client");
+            }
+            sleep(Duration::from_millis(700));
+        }
+    }
+
+    /// After Sign in: waits for Riot's answer. A rejected login (wrong password, rate limit,
+    /// ban) becomes an error; a 2FA prompt waits for the user to enter the code. If the client
+    /// never says either way, the login counts as sent, as before.
+    fn wait_for_result(log: &mut Log, status: &dyn Fn(super::Progress)) -> Result<()> {
+        use super::AuthState;
+        // The error shows for under a second before the form resets: poll often.
+        let agent = crate::rank::agent(true);
+        let start = Instant::now();
+        let mut last_check = start;
+        let mut mfa_since: Option<Instant> = None;
+        // Since when the 2FA prompt is gone without a login (Back pressed, or client closed).
+        let mut mfa_gone: Option<Instant> = None;
+        let mut last = String::new();
+        loop {
+            if !running(&["RiotClientServices.exe"]) || !running(&["Riot Client.exe"]) {
+                log.line("auth state: Riot Client closed".into());
+                bail!("Riot Client was closed before the login finished");
+            }
+            let state = match client_get(&agent, "/rso-authenticator/v1/authentication") {
+                Ok((200, v)) => super::auth_state(&v),
+                Ok((code, _)) => {
+                    if last != code.to_string() {
+                        log.line(format!("auth state: HTTP {code}"));
+                        last = code.to_string();
+                    }
+                    AuthState::Pending
+                }
+                Err(e) => {
+                    let e = format!("{e:#}");
+                    if last != e {
+                        log.line(format!("auth state: {e}"));
+                        last = e;
+                    }
+                    AuthState::Pending
+                }
+            };
+            let shown = format!("{state:?}");
+            if shown != last && state != AuthState::Pending {
+                log.line(format!("auth state: {shown}"));
+                last = shown;
+            }
+            let in_mfa = matches!(state, AuthState::Multifactor { .. });
+            match state {
+                AuthState::Success => return Ok(()),
+                // After the 2FA prompt was left, the form's errors belong to the user's own tries.
+                AuthState::Failed { code, retry_after } if mfa_since.is_none() => {
+                    bail!(super::failure_message(&code, retry_after))
+                }
+                AuthState::Multifactor { method, email } if mfa_since.is_none() => {
+                    mfa_since = Some(Instant::now());
+                    let via = match (method.as_str(), email.is_empty()) {
+                        (_, false) => format!(" (sent to {email})"),
+                        ("", true) => String::new(),
+                        (m, true) => format!(" ({m})"),
+                    };
+                    status(super::Progress::User(&format!("Riot wants your 2FA code{via}: enter it in the Riot Client")));
+                }
+                _ => {}
+            }
+            // Back on the login form after the 2FA prompt: the user cancelled. A short grace
+            // period covers the moment between a correct code and the login going through.
+            if mfa_since.is_some() {
+                if in_mfa {
+                    mfa_gone = None;
+                } else if mfa_gone.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(3) {
+                    log.line("auth state: left the 2FA prompt".into());
+                    bail!("2FA cancelled: the Riot Client went back to the login screen");
+                }
+            }
+            // Backup for a success the state endpoint has already moved past.
+            if last_check.elapsed() >= Duration::from_secs(1) {
+                last_check = Instant::now();
+                if let Ok((200, _)) = client_get(&agent, "/rso-auth/v1/authorization") {
+                    log.line("auth state: authorized".into());
+                    return Ok(());
+                }
+                // Missed the API's error: the form still carries the error marker.
+                if mfa_since.is_none() && find_riot_window().is_some_and(|h| crate::uia::login_error_shown(h as _)) {
+                    log.line("auth state: form shows a login error".into());
+                    bail!("Riot Client shows a login error: wrong username or password, or too many attempts");
+                }
+            }
+            match mfa_since {
+                Some(t) if t.elapsed() > Duration::from_secs(300) => {
+                    bail!("No 2FA code was entered within 5 minutes")
+                }
+                None if start.elapsed() > Duration::from_secs(20) => {
+                    log.line("auth state: no answer from the Riot Client, assuming the login went through".into());
+                    return Ok(());
+                }
+                _ => {}
+            }
+            sleep(Duration::from_millis(150));
+        }
     }
 
     fn kill(names: &[&str]) {
@@ -251,12 +531,28 @@ mod win {
         bail!("Riot Client not found — set its path in Settings")
     }
 
-    fn wait_for_window(timeout: Duration, log: &mut Log) -> Option<HWND> {
+    enum Window {
+        Found(HWND),
+        Crashed,
+        TimedOut,
+    }
+
+    fn wait_for_window(timeout: Duration, log: &mut Log) -> Window {
         let start = Instant::now();
         let mut last_dump = Instant::now() - Duration::from_secs(10);
+        let mut gone_since: Option<Instant> = None;
         while start.elapsed() < timeout {
             if let Some(h) = find_riot_window() {
-                return Some(h);
+                return Window::Found(h);
+            }
+            // The launcher process hands over to others while starting, so only count it as
+            // crashed once no Riot process has been running for a few seconds.
+            if running(RIOT_PROCESSES) {
+                gone_since = None;
+            } else if start.elapsed() > Duration::from_secs(3)
+                && gone_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(3)
+            {
+                return Window::Crashed;
             }
             // Keep the log current while waiting so it can be inspected mid-run.
             if last_dump.elapsed() >= Duration::from_secs(2) {
@@ -265,7 +561,7 @@ mod win {
             }
             sleep(Duration::from_millis(250));
         }
-        None
+        Window::TimedOut
     }
 
     // ---------- window helpers ----------

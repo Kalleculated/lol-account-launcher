@@ -102,6 +102,15 @@ Binary: `target\release\lol-login.exe`
   doesn't need focus, so you can keep working in another window. If the form can't be filled
   that way, the launcher falls back to focusing the window and typing
   username → Tab → password → Enter. League starts automatically afterwards (toggle in Settings).
+  If the Riot Client closes right after starting, or its window doesn't open within 45 seconds,
+  the launcher restarts it once before giving up.
+- After Sign in, the launcher asks the Riot Client (its local API) whether the login went
+  through and shows the answer: a wrong username or password, too many attempts (Riot blocks
+  logins for a while), a ban or another error from Riot, or that Riot wants a 2FA code.
+  While it waits for the code you can start another account; closing the Riot Client or
+  pressing Back ends the wait.
+- With "Start League after login" on, the launcher asks the Riot Client to start League once
+  the login went through, in case the client only opened the League page.
 
 - Switching accounts while already logged in is fine: the Riot Client and League are
   closed first and the launcher waits until they are gone. If a game is running, it asks
@@ -115,6 +124,25 @@ Binary: `target\release\lol-login.exe`
 - Cards show the equipped summoner icon with the level, then #TAG · server · rank crest.
   Icons and crests are fetched once from CommunityDragon and cached in
   `%APPDATA%\LolAccountLauncher\config\icons`.
+- Recent form: dots after the rank for the last 5 Solo/Duo games, oldest left (green win, red
+  loss, gray remake); the card's details list each game. They come from the League client at each
+  login with "Start League after login" on, and from the Riot API on each refresh (one request
+  per account, plus one per game not seen before).
+- Decay warning (Diamond and above, Solo/Duo only): the League client reports how many days
+  are banked before LP starts to decay, read at each login with "Start League after login" on.
+  From 7 days left the card shows "Decay in Nd" (red from 3 days, "Decaying" at 0); the card's
+  details always show the days banked. A newer Solo/Duo game seen with the Riot API adds one
+  game's days (Diamond 7, max 28; Master+ 1, max 14). For lower tiers the details say they
+  can't decay.
+- Details: the arrow at the right of a card folds out Solo/Duo and Flex (rank, wins/losses,
+  decay, MMR estimate), the LP chart, the recent Solo/Duo games (champion, result, K/D/A, CS
+  per minute, length) and the account's note. Open cards stay open after a restart.
+- LP history: each rank update (League client at login, or Riot API refresh) records the
+  Solo/Duo rank when it changed. The details show it as a chart with tier borders and the LP
+  gained or lost today, in 7 and in 30 days. Riot doesn't publish past LP, so the chart starts
+  from the last rank already saved and fills in from the next rank change on.
+- Recent games saved before the details existed show "—" until the next refresh or login
+  fetches them again.
 - Optional: a Riot API key refreshes all accounts with a Riot ID at once: see
   [Setup](#3-optional-riot-api-key-for-rank-refresh).
 
@@ -123,7 +151,7 @@ Binary: `target\release\lol-login.exe`
 With a Riot API key, each refresh also estimates the account's MMR from its last ranked game
 (Solo/Duo only, never Flex), the way op.gg and DPM.LOL do: the average current Solo/Duo rank of the other players
 in that game, shown as e.g. `MMR ≈ Emerald I`, with the rank colored by tier like the account's own. A green up arrow means the lobby was clearly
-above the account's Solo/Duo rank, a red down arrow below; hover for details (lobby rank with LP, win/loss, how far from your
+above the account's Solo/Duo rank, a red down arrow below; the card's details show more and explain it on hover (lobby rank with LP, win/loss, how far from your
 rank). Riot doesn't publish MMR, so this is only a guess, based on the players' ranks now (not at
 game time). Unranked players are left out, and at least 3 ranked players are needed.
 
@@ -176,11 +204,14 @@ OpenGL.
 
 - You can use other windows while it logs in. Only if it falls back to typing (the Riot window
   comes to the front), don't touch mouse/keyboard for the few seconds while it types.
-- Accounts with 2FA still need the code entered manually.
+- Accounts with 2FA still need the code entered in the Riot Client; the launcher says when
+  Riot is waiting for it and carries on (League start, rank) once the code is in.
 - Only one launcher can be open at a time; starting it again brings up the window of the one
   that's already running (also when it sits in the tray).
 - Ctrl+F searches by name, username, Riot ID, region, note or rank (e.g. "gold"); Esc clears.
 - The star next to a name (shown on hover) pins the account to the top, under "Pinned".
+- The Sort menu next to search orders accounts by last played, rank (Solo/Duo, then Flex), MMR
+  estimate or name. Pinned accounts stay on top, sorted the same way. The choice is remembered.
 - The ⋯ menu on a row edits the account or copies its username, password or Riot ID. Copied passwords stay out of the
   Windows clipboard history and are cleared after 30 s.
 - To preview the UI with fake data, point `LOLVAULT_DATA_DIR` at an empty folder and run

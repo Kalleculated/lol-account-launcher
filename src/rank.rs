@@ -1,7 +1,7 @@
 //! Rank and level, read either from the running League client (right after a
 //! login, no key needed) or from Riot's public API with a personal key.
 
-use crate::vault::{MmrEstimate, Rank, RankStats};
+use crate::vault::{DecayBank, FORM_GAMES, FormGame, LP_HISTORY_MAX, LpPoint, MmrEstimate, Rank, RankStats};
 use anyhow::{Context, Result, anyhow, bail};
 use base64::{Engine, engine::general_purpose::STANDARD as B64};
 use serde_json::Value;
@@ -15,7 +15,7 @@ pub struct ClientInfo {
     pub stats: RankStats,
 }
 
-fn agent(insecure_local: bool) -> ureq::Agent {
+pub(crate) fn agent(insecure_local: bool) -> ureq::Agent {
     let mut cfg = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(10)))
         .http_status_as_error(false);
@@ -26,7 +26,7 @@ fn agent(insecure_local: bool) -> ureq::Agent {
     cfg.build().into()
 }
 
-fn get_json(req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<(u16, Value)> {
+pub(crate) fn get_json(req: ureq::RequestBuilder<ureq::typestate::WithoutBody>) -> Result<(u16, Value)> {
     let mut resp = req.call().map_err(|e| anyhow!("{e}"))?;
     let status = resp.status().as_u16();
     let text = resp.body_mut().read_to_string().map_err(|e| anyhow!("{e}"))?;
@@ -68,7 +68,47 @@ fn try_client(agent: &ureq::Agent, now: u64) -> Result<ClientInfo> {
     // account is not shown as unranked.
     std::thread::sleep(Duration::from_secs(5));
     let ranked = get("/lol-ranked/v1/current-ranked-stats")?;
-    parse_client(&me, &ranked, now)
+    let mut info = parse_client(&me, &ranked, now)?;
+    // Recent form is extra: without it the rank is still worth keeping.
+    if let Ok(history) = get("/lol-match-history/v1/products/lol/current-summoner/matches?begIndex=0&endIndex=19") {
+        info.stats.form = parse_client_form(&history);
+    }
+    Ok(info)
+}
+
+/// The last Solo/Duo games from the League client's match history (only the logged-in
+/// player's own stats are in it).
+pub fn parse_client_form(history: &Value) -> Vec<FormGame> {
+    let mut games: Vec<FormGame> = history["games"]["games"]
+        .as_array()
+        .map(|gs| {
+            gs.iter()
+                .filter(|g| g["queueId"].as_u64() == Some(420))
+                .filter_map(|g| {
+                    let me = g["participants"].as_array()?.first()?;
+                    let stats = &me["stats"];
+                    let n = |k: &str| stats[k].as_u64().unwrap_or(0) as u32;
+                    let created = g["gameCreation"].as_u64().unwrap_or(0) / 1000;
+                    let duration = g["gameDuration"].as_u64().unwrap_or(0);
+                    Some(FormGame {
+                        match_id: format!("{}_{}", g["platformId"].as_str().unwrap_or_default(), g["gameId"].as_u64()?),
+                        played_at: created + duration,
+                        win: stats["win"].as_bool().unwrap_or(false),
+                        remake: stats["gameEndedInEarlySurrender"].as_bool().unwrap_or(false),
+                        champion: me["championId"].as_u64().unwrap_or(0) as u32,
+                        kills: n("kills"),
+                        deaths: n("deaths"),
+                        assists: n("assists"),
+                        cs: n("totalMinionsKilled") + n("neutralMinionsKilled"),
+                        duration: duration as u32,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    games.sort_by(|a, b| b.played_at.cmp(&a.played_at));
+    games.truncate(FORM_GAMES);
+    games
 }
 
 /// `LeagueClient:pid:port:password:https`
@@ -90,18 +130,55 @@ pub fn parse_client(me: &Value, ranked: &Value, now: u64) -> Result<ClientInfo> 
         let e = &ranked["queueMap"][q];
         rank_from(e["tier"].as_str(), e["division"].as_str(), &e["leaguePoints"], &e["wins"], &e["losses"])
     };
+    let solo = queue("RANKED_SOLO_5x5");
+    // Only Diamond and above decay; lower tiers report no meaningful count.
+    let decay = solo
+        .as_ref()
+        .filter(|r| decay_rules(&r.tier).is_some())
+        .and_then(|_| ranked["queueMap"]["RANKED_SOLO_5x5"]["warnings"]["daysUntilDecay"].as_i64())
+        .filter(|d| *d >= 0)
+        .map(|d| DecayBank { days: d as u32, read_at: now });
     Ok(ClientInfo {
         riot_id: if tag.is_empty() { name.to_string() } else { format!("{name}#{tag}") },
         stats: RankStats {
             level: me["summonerLevel"].as_u64().unwrap_or(0) as u32,
             profile_icon: me["profileIconId"].as_u64().unwrap_or(0) as u32,
-            solo: queue("RANKED_SOLO_5x5"),
+            solo,
             flex: queue("RANKED_FLEX_SR"),
             puuid: me["puuid"].as_str().unwrap_or_default().to_string(),
             checked_at: now,
             mmr: None,
+            decay,
+            form: Vec::new(),
+            lp_history: Vec::new(),
         },
     })
+}
+
+// ---------- Decay ----------
+
+/// Days banked per Solo/Duo game and the most that can be banked, for tiers that decay.
+pub fn decay_rules(tier: &str) -> Option<(u32, u32)> {
+    match tier {
+        "DIAMOND" => Some((7, 28)),
+        "MASTER" | "GRANDMASTER" | "CHALLENGER" => Some((1, 14)),
+        _ => None,
+    }
+}
+
+/// Days left before Solo/Duo decay starts (0 = decaying), for Diamond and above. Counts down
+/// from the League client's last reading; a newer Solo/Duo game seen through the Riot API adds
+/// one game's worth (more games may have been played, so this errs on the low side).
+pub fn decay_days_left(s: &RankStats, now: u64) -> Option<u32> {
+    let (per_game, cap) = decay_rules(&s.solo.as_ref()?.tier)?;
+    let bank = s.decay.as_ref()?;
+    let days_between = |a: u64, b: u64| (b.saturating_sub(a) / 86_400) as u32;
+    let (mut days, mut at) = (bank.days.min(cap), bank.read_at);
+    if let Some(m) = s.mmr.as_ref().filter(|m| m.queue == 420 && m.played_at > bank.read_at) {
+        days = (days.saturating_sub(days_between(at, m.played_at)) + per_game).min(cap);
+        at = m.played_at;
+    }
+    Some(days.saturating_sub(days_between(at, now)))
 }
 
 fn rank_from(tier: Option<&str>, division: Option<&str>, lp: &Value, wins: &Value, losses: &Value) -> Option<Rank> {
@@ -179,11 +256,13 @@ pub struct Api {
     sent: Mutex<VecDeque<Instant>>,
     /// League entries already fetched in this run, by puuid (duo partners share lobbies).
     entries: Mutex<HashMap<String, Value>>,
+    /// Matches already fetched in this run, by id (form and MMR share the last game).
+    matches: Mutex<HashMap<String, Value>>,
 }
 
 impl Api {
     pub fn new(key: &str) -> Self {
-        Self { agent: agent(false), key: key.trim().to_string(), sent: Mutex::default(), entries: Mutex::default() }
+        Self { agent: agent(false), key: key.trim().to_string(), sent: Mutex::default(), entries: Mutex::default(), matches: Mutex::default() }
     }
 
     /// Wait until one more request fits the rate limits.
@@ -260,6 +339,34 @@ impl Api {
         Ok(parse_entries(&summoner, &entries, &puuid, now))
     }
 
+    /// One match, cached for the life of this `Api`.
+    fn game(&self, region: &str, id: &str) -> Result<Value> {
+        if let Some(v) = self.matches.lock().unwrap().get(id) {
+            return Ok(v.clone());
+        }
+        let v = self.get(&format!("https://{}.api.riotgames.com/lol/match/v5/matches/{id}", match_host(region)), "Solo/Duo game")?;
+        self.matches.lock().unwrap().insert(id.to_string(), v.clone());
+        Ok(v)
+    }
+
+    /// The last Solo/Duo games, newest first. Games already in `prev` aren't fetched again,
+    /// so a refresh without new games costs one request.
+    pub fn form(&self, region: &str, puuid: &str, prev: &[FormGame]) -> Result<Vec<FormGame>> {
+        let ids = self.get(
+            &format!("https://{}.api.riotgames.com/lol/match/v5/matches/by-puuid/{puuid}/ids?queue=420&start=0&count={FORM_GAMES}", match_host(region)),
+            "match history",
+        )?;
+        let mut games = Vec::new();
+        for id in ids.as_array().into_iter().flatten().filter_map(|v| v.as_str()) {
+            // Games saved before details were kept (no champion) are fetched once more.
+            match prev.iter().find(|g| g.match_id == id && g.champion != 0) {
+                Some(g) => games.push(g.clone()),
+                None => games.push(form_game(id, &self.game(region, id)?, puuid)),
+            }
+        }
+        Ok(games)
+    }
+
     /// League entries of any player, cached for the life of this `Api`.
     fn entries_of(&self, platform: &str, puuid: &str) -> Result<Value> {
         if let Some(v) = self.entries.lock().unwrap().get(puuid) {
@@ -282,7 +389,7 @@ impl Api {
         if let Some(p) = prev.filter(|p| p.match_id == id && p.queue == 420) {
             return Ok(Some(p.clone()));
         }
-        let game = self.get(&format!("{base}/{id}"), "last Solo/Duo game")?;
+        let game = self.game(region, id)?;
         let mut scores = Vec::new();
         for other in lobby(&game, puuid) {
             match self.entries_of(platform, other) {
@@ -309,6 +416,9 @@ pub fn parse_entries(summoner: &Value, entries: &Value, puuid: &str, now: u64) -
         puuid: puuid.to_string(),
         checked_at: now,
         mmr: None,
+        decay: None,
+        form: Vec::new(),
+        lp_history: Vec::new(),
     }
 }
 
@@ -341,6 +451,27 @@ fn lobby_score(entries: &Value) -> Option<i32> {
         .find(|e| e["queueType"] == "RANKED_SOLO_5x5")
         .and_then(|e| rank_from(e["tier"].as_str(), e["rank"].as_str(), &e["leaguePoints"], &e["wins"], &e["losses"]))
         .map(|r| score(&r))
+}
+
+/// One game of the form dots, from a match-v5 answer.
+fn form_game(id: &str, game: &Value, me: &str) -> FormGame {
+    let info = &game["info"];
+    let ended = info["gameEndTimestamp"].as_u64().or_else(|| info["gameCreation"].as_u64()).unwrap_or(0);
+    let p = info["participants"].as_array().and_then(|ps| ps.iter().find(|p| p["puuid"] == me));
+    let flag = |k: &str| p.and_then(|p| p[k].as_bool()).unwrap_or(false);
+    let n = |k: &str| p.and_then(|p| p[k].as_u64()).unwrap_or(0) as u32;
+    FormGame {
+        match_id: id.to_string(),
+        played_at: ended / 1000,
+        win: flag("win"),
+        remake: flag("gameEndedInEarlySurrender"),
+        champion: n("championId"),
+        kills: n("kills"),
+        deaths: n("deaths"),
+        assists: n("assists"),
+        cs: n("totalMinionsKilled") + n("neutralMinionsKilled"),
+        duration: info["gameDuration"].as_u64().unwrap_or(0) as u32,
+    }
 }
 
 fn estimate(id: &str, game: &Value, me: &str, scores: &[i32]) -> MmrEstimate {
@@ -392,6 +523,29 @@ pub fn rank_of_score(s: i32) -> Rank {
     }
 }
 
+// ---------- LP history ----------
+
+/// Adds the current Solo/Duo rank to `history` when it differs from the last point.
+pub fn record_lp(history: &mut Vec<LpPoint>, solo: Option<&Rank>, at: u64) {
+    let Some(r) = solo else { return };
+    let score = score(r);
+    if history.last().is_some_and(|p| p.score == score) {
+        return;
+    }
+    history.push(LpPoint { at, score });
+    if history.len() > LP_HISTORY_MAX {
+        history.drain(..history.len() - LP_HISTORY_MAX);
+    }
+}
+
+/// LP gained (negative: lost) since `since`, from the rank held then (or the first point,
+/// if the history starts later) to the last point. None without two points to compare.
+pub fn lp_change(history: &[LpPoint], since: u64) -> Option<i32> {
+    let last = history.last()?;
+    let from = history.iter().rev().find(|p| p.at <= since).or(history.first())?;
+    (history.len() >= 2 && from.at < last.at).then(|| last.score - from.score)
+}
+
 // ---------- display ----------
 
 pub fn tier_name(tier: &str) -> String {
@@ -441,6 +595,99 @@ mod tests {
         assert_eq!((solo.wins, solo.losses), (10, 8));
         assert!(info.stats.flex.is_none());
         assert!(parse_client(&json!({}), &ranked, 1).is_err());
+        // Gold can't decay: whatever the client says is ignored.
+        assert!(info.stats.decay.is_none());
+    }
+
+    #[test]
+    fn form_from_client() {
+        let game = |id: u64, queue: u64, created: u64, win: bool, remake: bool| json!({
+            "gameId": id, "platformId": "EUW1", "queueId": queue, "gameCreation": created * 1000, "gameDuration": 1800,
+            "participants": [{"championId": 157, "stats": {"win": win, "gameEndedInEarlySurrender": remake, "kills": 6, "deaths": 1, "assists": 1, "totalMinionsKilled": 200, "neutralMinionsKilled": 25}}]
+        });
+        let history = json!({"games": {"games": [
+            game(1, 420, 1000, true, false),
+            game(2, 440, 9000, true, false), // Flex: left out
+            game(3, 420, 5000, false, false),
+            game(4, 420, 3000, false, true),
+            game(5, 420, 100, true, false),
+            game(6, 420, 200, true, false),
+            game(7, 420, 300, false, false),
+        ]}});
+        let form = parse_client_form(&history);
+        let ids: Vec<&str> = form.iter().map(|g| g.match_id.as_str()).collect();
+        assert_eq!(ids, ["EUW1_3", "EUW1_4", "EUW1_1", "EUW1_7", "EUW1_6"]);
+        assert_eq!(form[0], FormGame { match_id: "EUW1_3".into(), played_at: 6800, win: false, remake: false, champion: 157, kills: 6, deaths: 1, assists: 1, cs: 225, duration: 1800 });
+        assert!(form[1].remake);
+        assert!(parse_client_form(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn form_from_api() {
+        let game = json!({"info": {"gameEndTimestamp": 1_700_000_000_000u64, "gameDuration": 1500, "participants": [
+            {"puuid": "other", "win": false},
+            {"puuid": "me", "win": true, "gameEndedInEarlySurrender": false, "championId": 103, "kills": 2, "deaths": 3, "assists": 9, "totalMinionsKilled": 150, "neutralMinionsKilled": 4},
+        ]}});
+        let g = form_game("EUW1_9", &game, "me");
+        assert_eq!(g, FormGame { match_id: "EUW1_9".into(), played_at: 1_700_000_000, win: true, remake: false, champion: 103, kills: 2, deaths: 3, assists: 9, cs: 154, duration: 1500 });
+    }
+
+    #[test]
+    fn lp_history() {
+        let gold = |div: &str, lp: i32| Rank { tier: "GOLD".into(), division: div.into(), lp, ..Default::default() };
+        let mut h = Vec::new();
+        record_lp(&mut h, None, 1);
+        assert!(h.is_empty());
+        record_lp(&mut h, Some(&gold("II", 50)), 100);
+        record_lp(&mut h, Some(&gold("II", 50)), 200); // unchanged: no point
+        record_lp(&mut h, Some(&gold("II", 70)), 300);
+        record_lp(&mut h, Some(&gold("I", 10)), 400);
+        assert_eq!(h.iter().map(|p| p.at).collect::<Vec<_>>(), [100, 300, 400]);
+        assert_eq!(lp_change(&h, 350), Some(40)); // from Gold II 70 to Gold I 10
+        assert_eq!(lp_change(&h, 0), Some(60)); // history starts later: from the first point
+        assert_eq!(lp_change(&h, 500), None); // nothing changed since
+        assert_eq!(lp_change(&h[..1], 0), None);
+
+        for i in 0..LP_HISTORY_MAX as i32 + 10 {
+            record_lp(&mut h, Some(&gold("IV", i % 100)), 1000 + i as u64);
+        }
+        assert_eq!(h.len(), LP_HISTORY_MAX);
+    }
+
+    #[test]
+    fn decay() {
+        const DAY: u64 = 86_400;
+        let me = json!({"gameName": "Kalle", "tagLine": "EUW"});
+        let ranked = |tier: &str, days: i64| json!({"queueMap": {"RANKED_SOLO_5x5": {
+            "tier": tier, "division": "II", "leaguePoints": 10, "warnings": {"daysUntilDecay": days}
+        }}});
+        let read = 100 * DAY;
+        assert!(parse_client(&me, &ranked("EMERALD", 5), read).unwrap().stats.decay.is_none());
+        assert!(parse_client(&me, &ranked("DIAMOND", -1), read).unwrap().stats.decay.is_none());
+
+        let mut s = parse_client(&me, &ranked("DIAMOND", 10), read).unwrap().stats;
+        assert_eq!(s.decay, Some(DecayBank { days: 10, read_at: read }));
+        assert_eq!(decay_days_left(&s, read + DAY / 2), Some(10));
+        assert_eq!(decay_days_left(&s, read + 3 * DAY), Some(7));
+        assert_eq!(decay_days_left(&s, read + 30 * DAY), Some(0));
+
+        // A Solo/Duo game 4 days after the reading: 6 left then, +7 for the game.
+        s.mmr = Some(MmrEstimate { queue: 420, played_at: read + 4 * DAY, ..Default::default() });
+        assert_eq!(decay_days_left(&s, read + 5 * DAY), Some(12));
+        // Flex games don't count; neither do games before the reading.
+        s.mmr = Some(MmrEstimate { queue: 440, played_at: read + 4 * DAY, ..Default::default() });
+        assert_eq!(decay_days_left(&s, read + 5 * DAY), Some(5));
+        s.mmr = Some(MmrEstimate { queue: 420, played_at: read - DAY, ..Default::default() });
+        assert_eq!(decay_days_left(&s, read + 5 * DAY), Some(5));
+
+        // Master banks 1 day per game, at most 14.
+        let mut s = parse_client(&me, &ranked("MASTER", 14), read).unwrap().stats;
+        s.mmr = Some(MmrEstimate { queue: 420, played_at: read + DAY / 2, ..Default::default() });
+        assert_eq!(decay_days_left(&s, read + 2 * DAY), Some(13));
+
+        // Dropped below Diamond since: no warning.
+        s.solo.as_mut().unwrap().tier = "EMERALD".into();
+        assert_eq!(decay_days_left(&s, read), None);
     }
 
     #[test]

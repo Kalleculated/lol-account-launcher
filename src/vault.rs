@@ -75,6 +75,59 @@ pub struct RankStats {
     /// Estimated MMR from the last ranked game (Riot API only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mmr: Option<MmrEstimate>,
+    /// Solo/Duo decay bank as the League client reported it (Diamond and above).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decay: Option<DecayBank>,
+    /// The last Solo/Duo games, newest first (at most `FORM_GAMES`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub form: Vec<FormGame>,
+    /// Solo/Duo rank over time, one point per change (oldest first).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lp_history: Vec<LpPoint>,
+}
+
+/// Points kept per account (about a season of active play).
+pub const LP_HISTORY_MAX: usize = 300;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LpPoint {
+    /// Unix seconds.
+    pub at: u64,
+    /// Rank on one scale (`rank::score`): 100 per division, Master 0 LP = 2800.
+    pub score: i32,
+}
+
+/// How many recent games the form dots show.
+pub const FORM_GAMES: usize = 5;
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FormGame {
+    /// "EUW1_123…", so later refreshes only fetch new games.
+    pub match_id: String,
+    /// When the game ended (unix seconds).
+    pub played_at: u64,
+    pub win: bool,
+    /// Ended by an early surrender (remake): neither win nor loss.
+    pub remake: bool,
+    /// Champion id; 0 for games saved before details were kept.
+    pub champion: u32,
+    pub kills: u32,
+    pub deaths: u32,
+    pub assists: u32,
+    /// Minions plus monsters.
+    pub cs: u32,
+    /// Game length in seconds.
+    pub duration: u32,
+}
+
+/// Days left before Solo/Duo decay starts, as read from the League client at `read_at`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DecayBank {
+    pub days: u32,
+    pub read_at: u64,
 }
 
 /// Riot doesn't publish MMR; like op.gg and DPM.LOL this guesses it from the

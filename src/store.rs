@@ -16,6 +16,30 @@ const KEY_ENTRY: &str = "vault-key";
 const RIOT_KEY_ENTRY: &str = "riot-api-key";
 pub const DEFAULT_REMOTE_PATH: &str = "vault.lolvault";
 
+
+/// Order of the account list (pinned accounts stay in their own group on top).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SortBy {
+    #[default]
+    LastUsed,
+    Rank,
+    Mmr,
+    Name,
+}
+
+impl SortBy {
+    pub const ALL: [SortBy; 4] = [SortBy::LastUsed, SortBy::Rank, SortBy::Mmr, SortBy::Name];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SortBy::LastUsed => "Last played",
+            SortBy::Rank => "Rank",
+            SortBy::Mmr => "MMR",
+            SortBy::Name => "Name",
+        }
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -36,6 +60,10 @@ pub struct Settings {
     pub sync: SyncConfig,
     /// Stats-site buttons shown on each account.
     pub links: crate::links::LinkSettings,
+    /// Order of the account list.
+    pub sort: SortBy,
+    /// Ids of the accounts whose card is folded out.
+    pub expanded: Vec<String>,
 }
 
 impl Default for Settings {
@@ -50,6 +78,8 @@ impl Default for Settings {
             show_mmr: true,
             sync: SyncConfig::default(),
             links: Default::default(),
+            sort: SortBy::default(),
+            expanded: Vec::new(),
         }
     }
 }

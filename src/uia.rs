@@ -18,7 +18,7 @@ use windows::{
             Accessibility::{
                 CUIAutomation, IUIAutomation, IUIAutomationElement, IUIAutomationInvokePattern,
                 IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId,
-                UIA_AutomationIdPropertyId, UIA_InvokePatternId, UIA_PROPERTY_ID,
+                UIA_AutomationIdPropertyId, UIA_InvokePatternId, UIA_NamePropertyId, UIA_PROPERTY_ID,
                 UIA_ValuePatternId,
             },
             WindowsAndMessaging::{IsIconic, SW_SHOWNOACTIVATE, ShowWindow},
@@ -111,6 +111,18 @@ fn try_sign_in(
     unsafe { invoke.Invoke() }.context("press sign in")?;
     log("uia: sign in pressed".into());
     Ok(())
+}
+
+/// True while the login form shows Riot's error marker (its text isn't exposed, only the
+/// "Login error" label). Backup for when the local API's error was missed.
+pub fn login_error_shown(window: *mut core::ffi::c_void) -> bool {
+    let check = || -> Option<bool> {
+        let _com = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().ok().map(|_| Com)?;
+        let uia: IUIAutomation = unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }.ok()?;
+        let root = unsafe { uia.ElementFromHandle(HWND(window)) }.ok()?;
+        Some(find(&uia, &root, UIA_NamePropertyId, "Login error").is_some())
+    };
+    check().unwrap_or(false)
 }
 
 /// Fills both fields and returns the Sign in button once it has turned on.
