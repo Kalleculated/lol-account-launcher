@@ -135,8 +135,37 @@ pub fn league_dir() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Which Riot programs are running, for the status bar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Running {
+    /// The Riot Client (RiotClientServices.exe), with or without its window.
+    pub riot_client: bool,
+    /// The League client.
+    pub league: bool,
+    /// A League game.
+    pub game: bool,
+}
+
+#[cfg(not(windows))]
+pub fn running_now() -> Running {
+    Running::default()
+}
+
+#[cfg(not(windows))]
+pub fn wait_for_league(_timeout: std::time::Duration) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn close_riot_window() -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+pub fn shut_down_riot_client() {}
+
 #[cfg(windows)]
-pub use win::{game_running, league_dir, login};
+pub use win::{close_riot_window, game_running, league_dir, login, running_now, shut_down_riot_client, wait_for_league};
 
 #[cfg(windows)]
 mod win {
@@ -163,8 +192,8 @@ mod win {
         UI::WindowsAndMessaging::{
             BringWindowToTop, EnumWindows, GetClassNameW, GetForegroundWindow, GetWindowRect,
             GetWindowTextW,
-            GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW,
-            SetCursorPos, SetForegroundWindow, ShowWindow,
+            GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, SW_RESTORE, SW_SHOW,
+            SetCursorPos, SetForegroundWindow, ShowWindow, WM_CLOSE,
         },
     };
 
@@ -477,6 +506,47 @@ mod win {
     /// A League game (not just the client) is open.
     pub fn game_running() -> bool {
         running(&[GAME_PROCESS])
+    }
+
+    pub fn running_now() -> super::Running {
+        let procs = processes();
+        let any = |names: &[&str]| procs.iter().any(|(_, n)| names.iter().any(|x| n.eq_ignore_ascii_case(x)));
+        super::Running {
+            riot_client: any(&["RiotClientServices.exe"]),
+            league: any(&["LeagueClientUx.exe", "LeagueClient.exe"]),
+            game: any(&[GAME_PROCESS]),
+        }
+    }
+
+    /// Waits until the League client runs. False if it didn't start in time.
+    pub fn wait_for_league(timeout: Duration) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if running(&["LeagueClientUx.exe"]) {
+                return true;
+            }
+            sleep(Duration::from_millis(500));
+        }
+        false
+    }
+
+    /// Closes the Riot Client's window; the client goes on running in the tray.
+    /// False if no window was open.
+    pub fn close_riot_window() -> bool {
+        let wins: Vec<Win> = all_windows()
+            .into_iter()
+            .map(info)
+            .filter(|w| w.visible && !w.cloaked && w.w > 300 && w.h > 300 && is_riot(w))
+            .collect();
+        for w in &wins {
+            unsafe { PostMessageW(w.hwnd, WM_CLOSE, 0, 0) };
+        }
+        !wins.is_empty()
+    }
+
+    /// Ends the Riot Client completely: RiotClientServices.exe and its window processes.
+    pub fn shut_down_riot_client() {
+        kill(&["RiotClientServices.exe", "Riot Client.exe", "RiotClientUx.exe", "RiotClientUxRender.exe"]);
     }
 
     /// Install folder of the running League client (it holds the `lockfile`).

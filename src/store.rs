@@ -33,7 +33,7 @@ impl SortBy {
 
     pub fn label(self) -> &'static str {
         match self {
-            SortBy::LastUsed => "Last played",
+            SortBy::LastUsed => "Last login",
             SortBy::Rank => "Rank",
             SortBy::Mmr => "MMR",
             SortBy::Name => "Name",
@@ -47,8 +47,12 @@ pub struct Settings {
     pub riot_client_path: String,
     /// Start League automatically after login
     pub launch_league: bool,
-    /// Close the launcher after a successful login
+    /// Hide Warded in the tray (or close it, without a tray) after a successful login
     pub close_after_login: bool,
+    /// Once League starts, close the Riot Client's window (it stays in the tray).
+    pub close_riot_client: bool,
+    /// With `close_riot_client`: once League is up, end RiotClientServices.exe entirely.
+    pub quit_riot_client: bool,
     /// Look for a newer release on GitHub at start.
     pub check_updates: bool,
     /// The window close button hides to the tray instead of quitting.
@@ -94,6 +98,8 @@ impl Default for Settings {
             riot_client_path: String::new(),
             launch_league: true,
             close_after_login: false,
+            close_riot_client: false,
+            quit_riot_client: false,
             check_updates: true,
             close_to_tray: true,
             start_minimized: false,

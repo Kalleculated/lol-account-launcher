@@ -131,8 +131,17 @@ The binary is `target\release\warded.exe`.
   the wait.
 - With "Start League after login" on, Warded asks the Riot Client to start League once the login
   has worked. This covers the case where the client only opens the League page.
+- **Close the Riot Client to its tray after login** (off by default): once League has started,
+  Warded closes the Riot Client's window. The client keeps running in its tray. Without "Start
+  League after login" it closes the window right after the login.
+  - **Shut it down completely once League has started** (shown when the setting above is on):
+    Warded ends RiotClientServices.exe and its window processes 5 seconds after the League client
+    is up. This frees memory, but the next login or game launch has to start the Riot Client again.
 - You can switch accounts while logged in. Warded closes the Riot Client and League first and
   waits until they have exited. If a game is running, it asks before closing it.
+- The status bar shows at the bottom left whether the Riot Client is running and which Riot ID
+  the League client is signed in to ("In game" while a game runs). Warded checks every 3 seconds;
+  the Riot ID comes from the League client's local API.
 
 ## Ranks
 
@@ -239,7 +248,8 @@ Windows and Quit. Quick login on a locked vault opens the window so you can unlo
 Settings:
 
 - **Close to tray** (on by default): the X button hides the window, and Quit in the tray menu
-  exits. This also applies to "Close launcher after login".
+  exits. "Close Warded to tray after login" hides it in the tray after a successful login, whether
+  or not this is on.
 - **Start minimized to tray**: Warded starts without showing the window.
 - **Start with Windows**: adds an entry under `HKCU\…\CurrentVersion\Run` that starts Warded in the
   tray. If you move the exe, the entry stops working. Turn the setting off and on again to fix it.
@@ -279,7 +289,7 @@ password, Warded asks for it.
 - Ctrl+F searches by name, username, Riot ID, region, note or rank (for example "gold"). Esc clears
   the search.
 - The star next to a name (visible on hover) pins the account to the top, under "Pinned".
-- The Sort menu next to the search box sorts accounts by last played, rank (Solo/Duo, then Flex),
+- The Sort menu next to the search box sorts accounts by last login, rank (Solo/Duo, then Flex),
   MMR estimate or name. Pinned accounts stay on top and are sorted the same way. Warded remembers
   your choice.
 - The ⋯ menu on a row edits the account or copies its username, password or Riot ID. Copied

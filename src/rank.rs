@@ -148,6 +148,20 @@ pub fn parse_lockfile(s: &str) -> Option<(u16, String)> {
     Some((parts[2].parse().ok()?, parts[3].to_string()))
 }
 
+/// Riot ID of the account signed in to the running League client, if it has one yet.
+pub fn client_account(agent: &ureq::Agent) -> Option<String> {
+    let dir = crate::riot::league_dir()?;
+    let lock = std::fs::read_to_string(dir.join("lockfile")).ok()?;
+    let (port, password) = parse_lockfile(&lock)?;
+    let auth = format!("Basic {}", B64.encode(format!("riot:{password}")));
+    let (status, me) = get_json(agent.get(format!("https://127.0.0.1:{port}/lol-summoner/v1/current-summoner")).header("Authorization", &auth)).ok()?;
+    let name = me["gameName"].as_str().filter(|n| status == 200 && !n.is_empty())?;
+    Some(match me["tagLine"].as_str().filter(|t| !t.is_empty()) {
+        Some(tag) => format!("{name}#{tag}"),
+        None => name.to_string(),
+    })
+}
+
 /// Season end and next start for Solo/Duo from the client's ranked stats
 /// (`seasons.RANKED_SOLO_5x5`, in milliseconds there).
 pub fn season_dates(ranked: &Value) -> Option<crate::store::SeasonDates> {

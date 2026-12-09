@@ -22,7 +22,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -186,6 +186,57 @@ struct RankResult {
     stats: Result<RankStats, String>,
 }
 
+/// What the Riot Client and League are doing right now, for the status bar.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ClientWatch {
+    running: riot::Running,
+    /// Riot ID signed in to the League client.
+    account: Option<String>,
+}
+
+/// Looks at the Riot processes every few seconds and repaints when something changed.
+fn start_client_watch(ctx: egui::Context) -> Arc<Mutex<ClientWatch>> {
+    let shared = Arc::new(Mutex::new(ClientWatch::default()));
+    let out = shared.clone();
+    std::thread::spawn(move || {
+        let agent = rank::agent(true);
+        loop {
+            let running = riot::running_now();
+            let account = if running.league { rank::client_account(&agent) } else { None };
+            let now = ClientWatch { running, account };
+            // Never hold the lock past this block: the UI reads it every frame.
+            let changed = {
+                let mut cur = shared.lock().unwrap();
+                let changed = *cur != now;
+                if changed {
+                    *cur = now;
+                }
+                changed
+            };
+            if changed {
+                ctx.request_repaint();
+            }
+            std::thread::sleep(Duration::from_secs(3));
+        }
+    });
+    out
+}
+
+/// A dot and a label, in the status bar.
+fn status_chip(ui: &mut egui::Ui, on: bool, text: &str, tip: &str) {
+    let color = if on { TEAL } else { MUTED };
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+        if on {
+            ui.painter().circle_filled(rect.center(), 3.5, color);
+        } else {
+            ui.painter().circle_stroke(rect.center(), 3.0, egui::Stroke::new(1.2, color));
+        }
+        ui.label(RichText::new(text).color(color).size(12.0)).on_hover_text(tip);
+    });
+}
+
 #[derive(Default)]
 struct RankShared {
     /// An API refresh is running.
@@ -272,6 +323,8 @@ struct App {
     confirm_switch: Option<String>,
     reunlock: Option<Reunlock>,
     ranks: Arc<Mutex<RankShared>>,
+    /// Riot Client and League state, kept current by a background thread.
+    watch: Arc<Mutex<ClientWatch>>,
     /// Ranks were refreshed from the API once after unlocking.
     auto_refreshed: bool,
     /// Cached so the keyring is not read every frame.
@@ -279,6 +332,8 @@ struct App {
     icons: icons::Icons,
     /// Bumped per login, so an older login's rank lookup knows it is stale.
     login_gen: Arc<AtomicU64>,
+    /// Set by a finished login with "Close Warded to tray after login": hide, even if X quits.
+    hide_after_login: Arc<AtomicBool>,
     status: Arc<Mutex<Status>>,
     sync: Arc<Mutex<SyncShared>>,
     sync_view: SyncView,
@@ -325,10 +380,12 @@ impl App {
             confirm_switch: None,
             reunlock: None,
             ranks: Arc::new(Mutex::new(RankShared::default())),
+            watch: start_client_watch(cc.egui_ctx.clone()),
             auto_refreshed: false,
             has_riot_key: store::riot_api_key().is_some(),
             icons: icons::Icons::new(store::data_dir().join("icons")),
             login_gen: Arc::new(AtomicU64::new(0)),
+            hide_after_login: Arc::new(AtomicBool::new(false)),
             status: Arc::new(Mutex::new(Status::Idle)),
             sync: Arc::new(Mutex::new(SyncShared::default())),
             sync_view: SyncView::Idle,
@@ -822,11 +879,14 @@ impl App {
             close_game,
         };
         let close_after = self.settings.close_after_login;
+        let close_riot = self.settings.close_riot_client;
+        let quit_riot = close_riot && self.settings.quit_riot_client;
         self.persist();
 
         let status = self.status.clone();
         let ranks = self.ranks.clone();
         let login_gen = self.login_gen.clone();
+        let hide_after_login = self.hide_after_login.clone();
         let my_gen = login_gen.fetch_add(1, Ordering::SeqCst) + 1;
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -854,6 +914,25 @@ impl App {
             match result {
                 Ok(()) => {
                     set(Status::Ok(format!("Logged in as {name}")));
+                    if close_riot {
+                        let login_gen = login_gen.clone();
+                        std::thread::spawn(move || {
+                            // Without League there is nothing to wait for.
+                            let league = launch_league && riot::wait_for_league(Duration::from_secs(180));
+                            if login_gen.load(Ordering::SeqCst) != my_gen {
+                                return; // a newer login owns the client now
+                            }
+                            if league {
+                                // Let the League client finish taking over from the Riot Client.
+                                std::thread::sleep(Duration::from_secs(5));
+                            }
+                            if quit_riot && league {
+                                riot::shut_down_riot_client();
+                            } else {
+                                riot::close_riot_window();
+                            }
+                        });
+                    }
                     if launch_league {
                         // Read rank and Riot ID from the League client once it is up.
                         let current = || login_gen.load(Ordering::SeqCst) == my_gen;
@@ -876,7 +955,8 @@ impl App {
                     if close_after {
                         // Give the UI a moment to save the rank first.
                         std::thread::sleep(Duration::from_secs(2));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        hide_after_login.store(true, Ordering::SeqCst);
+                        ctx.request_repaint();
                     }
                 }
                 Err(e) => set(Status::Err(format!("{e:#}"))),
@@ -1489,6 +1569,14 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
+        if self.hide_after_login.swap(false, Ordering::SeqCst) {
+            // Without a tray icon there is nothing to hide to: close.
+            if self.tray.is_some() {
+                self.hide_window(&ctx);
+            } else {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
         if self.tray.is_some() {
             // X hides to the tray unless quitting for real.
             if ctx.input(|i| i.viewport().close_requested()) && self.settings.close_to_tray && !self.quitting {
@@ -1646,15 +1734,36 @@ impl eframe::App for App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let (color, text) = match &status {
-                        Status::Idle => (MUTED, "Ready".to_string()),
+                        Status::Idle => (MUTED, String::new()),
                         Status::Busy(s) | Status::Waiting(s) => (TEXT, s.clone()),
                         Status::Ok(s) => (TEAL, s.clone()),
                         Status::Err(s) => (DANGER, s.clone()),
                     };
-                    if busy || matches!(status, Status::Waiting(_)) {
+                    let w = self.watch.lock().unwrap().clone();
+                    status_chip(
+                        ui,
+                        w.running.riot_client,
+                        "Riot Client",
+                        if w.running.riot_client { "The Riot Client is running" } else { "The Riot Client is not running" },
+                    );
+                    let (league, tip) = match (&w.account, w.running.game, w.running.league) {
+                        (Some(a), true, _) => (format!("In game: {a}"), format!("A League game is running, signed in as {a}")),
+                        (None, true, _) => ("In game".to_string(), "A League game is running".to_string()),
+                        (Some(a), false, _) => (format!("League: {a}"), format!("The League client is signed in as {a}")),
+                        (None, false, true) => ("League".to_string(), "The League client is starting".to_string()),
+                        (None, false, false) => ("League".to_string(), "The League client is not running".to_string()),
+                    };
+                    status_chip(ui, w.running.league || w.running.game, &league, &tip);
+                    let spin = busy || matches!(status, Status::Waiting(_));
+                    if spin || !text.is_empty() {
+                        ui.label(RichText::new("·").color(MUTED));
+                    }
+                    if spin {
                         ui.add(egui::Spinner::new().size(12.0).color(ACCENT));
                     }
-                    ui.label(RichText::new(text).color(color).size(12.0));
+                    if !text.is_empty() {
+                        ui.label(RichText::new(text).color(color).size(12.0));
+                    }
                     if unlocked {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(RichText::new(format!("{} accounts", self.vault.live_count())).color(MUTED).size(12.0));
@@ -2753,7 +2862,7 @@ fn account_details(ui: &mut egui::Ui, acc: &VaultAccount, show_mmr: bool, icons:
     ui.add_space(10.0);
     let mut info = format!("Login: {}", acc.username);
     if let Some(t) = acc.last_used {
-        info.push_str(&format!("  ·  last played {}", ago(t)));
+        info.push_str(&format!("  ·  last login {}", ago(t)));
     }
     ui.label(RichText::new(info).color(MUTED).size(11.5));
     if !acc.note.is_empty() {
@@ -3205,7 +3314,22 @@ impl App {
                         .changed();
                     ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.launch_league, "Start League after login").changed();
-                    changed |= ui.checkbox(&mut s.close_after_login, "Close launcher after login").changed();
+                    changed |= ui.checkbox(&mut s.close_after_login, "Close Warded to tray after login").changed();
+                    changed |= ui
+                        .checkbox(&mut s.close_riot_client, "Close the Riot Client to its tray after login")
+                        .on_hover_text("Once League has started (or right after login, without League).")
+                        .changed();
+                    if s.close_riot_client {
+                        ui.indent("quit_riot", |ui| {
+                            changed |= ui
+                                .checkbox(&mut s.quit_riot_client, "Shut it down completely once League has started")
+                                .on_hover_text(
+                                    "Ends RiotClientServices.exe. Saves memory, but the next login or \
+                                     game launch has to start the Riot Client again.",
+                                )
+                                .changed();
+                        });
+                    }
                     changed |= ui
                         .checkbox(&mut s.click_to_expand, "Click a card to show its details (not just the arrow)")
                         .changed();
