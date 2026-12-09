@@ -867,7 +867,6 @@ impl App {
             return self.set_status(Status::Err("No password saved for this account — edit it first".into()));
         }
         acc.last_used = Some(store::now());
-        let name = acc.display_name().to_string();
         let account_id = acc.id.clone();
         let region = acc.region.clone();
         let launch_league = self.settings.launch_league;
@@ -913,23 +912,34 @@ impl App {
             });
             match result {
                 Ok(()) => {
-                    set(Status::Ok(format!("Logged in as {name}")));
+                    // The status bar's League indicator shows the account once it is signed in.
+                    set(Status::Idle);
                     if close_riot {
                         let login_gen = login_gen.clone();
                         std::thread::spawn(move || {
-                            // Without League there is nothing to wait for.
-                            let league = launch_league && riot::wait_for_league(Duration::from_secs(180));
-                            if login_gen.load(Ordering::SeqCst) != my_gen {
-                                return; // a newer login owns the client now
-                            }
-                            if league {
-                                // Let the League client finish taking over from the Riot Client.
-                                std::thread::sleep(Duration::from_secs(5));
-                            }
-                            if quit_riot && league {
-                                riot::shut_down_riot_client();
-                            } else {
+                            let current = || login_gen.load(Ordering::SeqCst) == my_gen;
+                            if !launch_league {
+                                // Without League there is nothing to wait for.
                                 riot::close_riot_window();
+                                return;
+                            }
+                            // The window can go to the tray as soon as League starts.
+                            let start = std::time::Instant::now();
+                            while !riot::running_now().league {
+                                if !current() || start.elapsed() > Duration::from_secs(180) {
+                                    return; // a newer login owns the client, or League never came
+                                }
+                                std::thread::sleep(Duration::from_millis(500));
+                            }
+                            // Closes the window whether the client has minimized it or not.
+                            riot::close_riot_window();
+                            // Ending the client before League has finished loading breaks the
+                            // League login, so wait for that.
+                            if quit_riot && rank::wait_for_client_ready(Duration::from_secs(300), current) && current() {
+                                std::thread::sleep(Duration::from_secs(3));
+                                if current() {
+                                    riot::shut_down_riot_client();
+                                }
                             }
                         });
                     }
@@ -3317,12 +3327,12 @@ impl App {
                     changed |= ui.checkbox(&mut s.close_after_login, "Close Warded to tray after login").changed();
                     changed |= ui
                         .checkbox(&mut s.close_riot_client, "Close the Riot Client to its tray after login")
-                        .on_hover_text("Once League has started (or right after login, without League).")
+                        .on_hover_text("As soon as League starts (or right after login, without League).")
                         .changed();
                     if s.close_riot_client {
                         ui.indent("quit_riot", |ui| {
                             changed |= ui
-                                .checkbox(&mut s.quit_riot_client, "Shut it down completely once League has started")
+                                .checkbox(&mut s.quit_riot_client, "Shut it down completely once League has loaded")
                                 .on_hover_text(
                                     "Ends RiotClientServices.exe. Saves memory, but the next login or \
                                      game launch has to start the Riot Client again.",

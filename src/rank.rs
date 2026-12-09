@@ -162,6 +162,32 @@ pub fn client_account(agent: &ureq::Agent) -> Option<String> {
     })
 }
 
+/// True once the League client has finished loading: the login has succeeded and the
+/// client says play is available (its loading bar is done).
+pub fn client_ready(agent: &ureq::Agent) -> bool {
+    let Some(dir) = crate::riot::league_dir() else { return false };
+    let Ok(lock) = std::fs::read_to_string(dir.join("lockfile")) else { return false };
+    let Some((port, password)) = parse_lockfile(&lock) else { return false };
+    let auth = format!("Basic {}", B64.encode(format!("riot:{password}")));
+    let get = |path: &str| get_json(agent.get(format!("https://127.0.0.1:{port}{path}")).header("Authorization", &auth)).ok().filter(|(s, _)| *s == 200).map(|(_, v)| v);
+    let logged_in = get("/lol-login/v1/session").is_some_and(|v| v["state"] == "SUCCEEDED");
+    logged_in && get("/lol-gameflow/v1/availability").is_some_and(|v| v["isAvailable"] == true)
+}
+
+/// Waits until the League client has finished loading (see `client_ready`).
+/// False on timeout, or once `current` turns false.
+pub fn wait_for_client_ready(timeout: Duration, current: impl Fn() -> bool) -> bool {
+    let agent = agent(true);
+    let start = Instant::now();
+    while start.elapsed() < timeout && current() {
+        if client_ready(&agent) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    false
+}
+
 /// Season end and next start for Solo/Duo from the client's ranked stats
 /// (`seasons.RANKED_SOLO_5x5`, in milliseconds there).
 pub fn season_dates(ranked: &Value) -> Option<crate::store::SeasonDates> {

@@ -152,11 +152,6 @@ pub fn running_now() -> Running {
 }
 
 #[cfg(not(windows))]
-pub fn wait_for_league(_timeout: std::time::Duration) -> bool {
-    false
-}
-
-#[cfg(not(windows))]
 pub fn close_riot_window() -> bool {
     false
 }
@@ -165,7 +160,7 @@ pub fn close_riot_window() -> bool {
 pub fn shut_down_riot_client() {}
 
 #[cfg(windows)]
-pub use win::{close_riot_window, game_running, league_dir, login, running_now, shut_down_riot_client, wait_for_league};
+pub use win::{close_riot_window, game_running, league_dir, login, running_now, shut_down_riot_client};
 
 #[cfg(windows)]
 mod win {
@@ -518,25 +513,14 @@ mod win {
         }
     }
 
-    /// Waits until the League client runs. False if it didn't start in time.
-    pub fn wait_for_league(timeout: Duration) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
-            if running(&["LeagueClientUx.exe"]) {
-                return true;
-            }
-            sleep(Duration::from_millis(500));
-        }
-        false
-    }
-
     /// Closes the Riot Client's window; the client goes on running in the tray.
     /// False if no window was open.
     pub fn close_riot_window() -> bool {
         let wins: Vec<Win> = all_windows()
             .into_iter()
             .map(info)
-            .filter(|w| w.visible && !w.cloaked && w.w > 300 && w.h > 300 && is_riot(w))
+            // The client minimizes itself when League starts: take its minimized window too.
+            .filter(|w| w.visible && !w.cloaked && is_riot(w) && (unsafe { IsIconic(w.hwnd) } != 0 || (w.w > 300 && w.h > 300)))
             .collect();
         for w in &wins {
             unsafe { PostMessageW(w.hwnd, WM_CLOSE, 0, 0) };
