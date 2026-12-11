@@ -360,6 +360,8 @@ impl App {
         apply_theme(&cc.egui_ctx);
         let dir = store::data_dir();
         let settings = Settings::load(&dir);
+        idle::set_lock_on_shutdown(settings.lock_on_shutdown);
+        idle::watch_shutdown();
         let mut app = Self {
             dir,
             settings,
@@ -755,6 +757,7 @@ impl App {
     }
 
     fn save_settings(&self) {
+        idle::set_lock_on_shutdown(self.settings.lock_on_shutdown);
         if let Err(e) = self.settings.save(&self.dir) {
             self.set_status(Status::Err(format!("Saving settings failed: {e:#}")));
         }
@@ -3436,6 +3439,7 @@ impl App {
                     });
                     ui.add_space(4.0);
                     changed |= ui.checkbox(&mut s.lock_with_windows, "Lock when Windows locks (Win+L, sleep)").changed();
+                    changed |= ui.checkbox(&mut s.lock_on_shutdown, "Lock when Windows shuts down, restarts or signs out").changed();
                     ui.label(
                         RichText::new(
                             "Input anywhere on the PC counts, so playing keeps the vault open. \

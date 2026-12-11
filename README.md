@@ -268,6 +268,9 @@ Settings → Master password → Auto-lock locks the vault on its own:
 - **Lock when there is no keyboard or mouse input for** 5, 10, 15 or 30 minutes, 1 or 2 hours (on,
   15 minutes by default). Input anywhere on the PC counts, so the vault stays open while you play.
 - **Lock when Windows locks** (on by default): Win+L, or the lock screen after sleep.
+- **Lock when Windows shuts down, restarts or signs out** (off by default): Warded forgets
+  "Remember on this PC" just before Windows ends it, so the next start asks for the master
+  password. Without this, a vault that was open opens again on its own after a reboot.
 
 A login that is still running finishes first. Like Lock vault in the tray menu, auto-lock also
 forgets "Remember on this PC", so the next unlock needs the master password. Turn both options

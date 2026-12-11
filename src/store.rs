@@ -77,6 +77,8 @@ pub struct Settings {
     pub auto_lock_mins: u32,
     /// Lock the vault when Windows locks.
     pub lock_with_windows: bool,
+    /// Forget "Remember on this PC" when Windows shuts down, restarts or signs out.
+    pub lock_on_shutdown: bool,
     /// The mastery page lists champions from this combined level up; 0 = all.
     pub mastery_min_level: u32,
     /// When the ranked season ends, by region, as the League client last reported it.
@@ -113,6 +115,7 @@ impl Default for Settings {
             auto_lock: true,
             auto_lock_mins: 15,
             lock_with_windows: true,
+            lock_on_shutdown: false,
             mastery_min_level: 7,
             season: Default::default(),
         }
