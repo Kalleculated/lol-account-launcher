@@ -1776,9 +1776,7 @@ impl eframe::App for App {
                     }
                     if unlocked {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            ui.label(RichText::new(format!("{} accounts", self.vault.live_count())).color(MUTED).size(12.0));
                             if self.settings.sync.enabled() {
-                                ui.label(RichText::new("·").color(MUTED));
                                 let (text, color, tip) = match &self.sync_view {
                                     SyncView::Running => ("Syncing…".to_string(), ACCENT, String::new()),
                                     SyncView::Err(e) => ("Sync error".to_string(), DANGER, e.clone()),

@@ -363,7 +363,10 @@ mod win {
                 r => log.line(format!("launch league: {:?}", r.map_err(|e| format!("{e:#}")))),
             }
             if start.elapsed() > Duration::from_secs(20) {
-                bail!("Logged in, but League didn't start: press Play in the Riot Client");
+                // League often starts a bit later on its own, so this is no error: the status
+                // bar shows it once it runs.
+                log.line("league did not start within 20s; giving up the start request".into());
+                return Ok(());
             }
             sleep(Duration::from_millis(700));
         }
