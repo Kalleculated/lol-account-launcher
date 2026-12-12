@@ -349,27 +349,63 @@ mod win {
         let agent = crate::rank::agent(true);
         // The launch flag only opens the League page, so ask for the start right away.
         // The client may still be setting up after the login; retry for a while.
-        let start = Instant::now();
+        let mut start = Instant::now();
+        let mut update_since: Option<Instant> = None;
+        let mut requested = false;
         loop {
             if running(&league) {
-                log.line("league already running".into());
+                log.line("league running".into());
                 return Ok(());
             }
-            match client_post(&agent, "/product-launcher/v1/products/league_of_legends/patchlines/live") {
-                Ok(code) if (200..300).contains(&code) => {
-                    log.line(format!("launch league: HTTP {code}"));
+            // While League updates, the client shows "Updating" instead of Play and ignores
+            // the start request: wait for the update, then ask again.
+            if let Some(state) = league_patch_state(&agent).filter(|s| s != "up_to_date") {
+                let since = *update_since.get_or_insert_with(|| {
+                    log.line(format!("league patch state {state:?}: waiting for the update"));
+                    status(super::Progress::Step("Waiting for the League update to finish…"));
+                    Instant::now()
+                });
+                if !running(&["RiotClientServices.exe"]) {
+                    log.line("riot client closed during the update".into());
                     return Ok(());
                 }
-                r => log.line(format!("launch league: {:?}", r.map_err(|e| format!("{e:#}")))),
+                if since.elapsed() > Duration::from_secs(90 * 60) {
+                    bail!("The League update did not finish within 90 minutes");
+                }
+                sleep(Duration::from_secs(2));
+                continue;
+            }
+            if update_since.take().is_some() {
+                log.line("league update done".into());
+                status(super::Progress::Step("Starting League…"));
+                start = Instant::now();
+                requested = false;
+            }
+            if !requested {
+                match client_post(&agent, "/product-launcher/v1/products/league_of_legends/patchlines/live") {
+                    Ok(code) if (200..300).contains(&code) => {
+                        log.line(format!("launch league: HTTP {code}"));
+                        // Keep watching for a moment: an update can still begin instead.
+                        requested = true;
+                    }
+                    r => log.line(format!("launch league: {:?}", r.map_err(|e| format!("{e:#}")))),
+                }
             }
             if start.elapsed() > Duration::from_secs(20) {
                 // League often starts a bit later on its own, so this is no error: the status
                 // bar shows it once it runs.
-                log.line("league did not start within 20s; giving up the start request".into());
+                log.line("league not running after 20s; done waiting".into());
                 return Ok(());
             }
             sleep(Duration::from_millis(700));
         }
+    }
+
+    /// The League install's patch state from the Riot Client: "up_to_date" when Play is
+    /// available; something else while it updates. None if the client doesn't say.
+    fn league_patch_state(agent: &ureq::Agent) -> Option<String> {
+        let (code, v) = client_get(agent, "/patch/v1/installs/league_of_legends.live/status").ok()?;
+        (code == 200).then(|| v["patch"]["state"].as_str().map(str::to_string)).flatten()
     }
 
     /// After Sign in: waits for Riot's answer. A rejected login (wrong password, rate limit,

@@ -130,7 +130,9 @@ The binary is `target\release\warded.exe`.
   waits for the code you can start another account. Closing the Riot Client or pressing Back stops
   the wait.
 - With "Start League after login" on, Warded asks the Riot Client to start League once the login
-  has worked. This covers the case where the client only opens the League page.
+  has worked. This covers the case where the client only opens the League page. If League is
+  updating (the client shows "Updating" instead of Play), Warded waits until the update is done
+  and then starts League.
 - **Close the Riot Client to its tray after login** (off by default): as soon as League starts,
   Warded closes the Riot Client's window. The client keeps running in its tray. Without "Start
   League after login" it closes the window right after the login.
